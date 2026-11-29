@@ -14,7 +14,9 @@
 #define FM1_INPUT_TRIM 0                            /* (no factory curves needed: the buttons only) */
 #define FL_RANGE_OK(off, n) FL_LOADER_RANGE_OK(off, n)   /* the board map's: the app area, the records up to BTIF */
 #define LDR_NO_RES 1                                /* no resource region (3b): the store is above BTIF, never the
-                                                     * loader's; fm1-base's build refuses resources on the SMK */
+                                                     * loader's; nor extra regions (3c): the FM-1's windows for them
+                                                     * would take this board's staging and run into BTIF; fm1-base's
+                                                     * build refuses resources and extras on the SMK */
 #define OTA_AREA FL_OTA_LO
 #define LDR_APP_HI FL_APP_HI
 #define LDR_REC_LO FL_REC_LO
