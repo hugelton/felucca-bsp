@@ -815,6 +815,61 @@ static void test_keyboard(int via_hub)
            via_hub ? "behind a hub" : "direct");
 }
 
+static void test_raw(void)
+{
+    uint32_t p = 0;
+    connect(KBD);
+    host_on();
+    assert(enumerate());
+    uh.msg = 0;
+    mi_r = mi_w = 0;
+    assert(!usb_host_rx(&p));                           /* off by default: nothing waits */
+
+    /* raw: every packet as it came (SysEx, cable 1), CIN 0 padding left out, none to the MIDI input ring */
+    usb_host_raw(1);
+    push_packet(0x4F7DF004u);                           /* SysEx start on cable 0 */
+    push_packet(0x00000000u);                           /* CIN 0: padding */
+    push_packet(0x7F409119u);                           /* a note on cable 1 */
+    push_packet(0x643C9009u);                           /* a note on cable 0 */
+    poll_n(8);
+    assert(mi_w == mi_r);
+    assert(usb_host_rx(&p) && p == 0x4F7DF004u);
+    assert(usb_host_rx(&p) && p == 0x7F409119u);        /* the cable bits stay */
+    assert(usb_host_rx(&p) && p == 0x643C9009u);
+    assert(!usb_host_rx(&p));
+
+    /* a ring with less than 16 free holds the packet in the endpoint; the reader makes room, the packet arrives */
+    uh_raw_r = 0;
+    uh_raw_w = UH_RAW_N - 10u;
+    push_packet(0x643C9009u);
+    poll_n(4);
+    assert(uh_raw_w == UH_RAW_N - 10u);
+    uh_raw_r = uh_raw_w;
+    poll_n(2);
+    assert(uh_raw_w == uh_raw_r + 1u);
+    uh_raw_r = uh_raw_w;
+
+    /* off again: what waits is dropped, the MIDI input as before */
+    push_packet(0x643C9009u);
+    poll_n(2);
+    usb_host_raw(0);
+    assert(!usb_host_rx(&p));
+    push_packet(0x643C9009u);
+    poll_n(4);
+    assert(mi_w == mi_r + 1u && midi_in_q[mi_r % MQ] == 0x643C9009u);
+    mi_r = mi_w;
+
+    usb_host_switch(0);
+    usb_host_task(fm1_ms);
+    assert(!uh.on && !uh.run);
+    uh.msg = 0;
+    usb.up = 0;
+    usb_retry(fm1_ms + 5000u);
+    assert(usb.up);
+    usb.up = 0;
+    puts("USB host: raw input: every packet, padding left out, back-pressure, off again: OK");
+}
+
 static void test_no_midi(void)
 {
     connect(STICK);
@@ -1187,6 +1242,7 @@ int main(void)
     test_device_mode_untouched();
     test_keyboard(0);
     test_keyboard(1);
+    test_raw();
     test_no_midi();
     test_idle_hub(0);
     test_idle_hub(1);
