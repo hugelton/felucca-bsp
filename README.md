@@ -87,6 +87,7 @@ Licences" notice). See the notes at the top. Credits, including the JieLi SDK (A
 | [fm1-base](https://github.com/charlesvestal/fm1-base) | M-VAVE FM-1 | MPL-2.0 | A base and template for FM-1 firmware: platform, host simulator, browser emulator, Bluetooth MIDI, WiFi, USB audio. |
 | [CTL-1](https://github.com/charlesvestal/fm1-ctl) | M-VAVE FM-1 | MPL-2.0 | A MIDI controller with velocity and aftertouch, scales and chords, an arpeggiator, a Euclidean drum sequencer and GM sounds; USB and Bluetooth MIDI. On fm1-base. |
 | [Radio](https://github.com/charlesvestal/fm1-radio) | M-VAVE FM-1 | MPL-2.0 | An internet radio over WiFi: Radio Garden's stations, MP3 and HE-AAC, punch-in effects. On fm1-base. |
+| [Burger Studio](https://perawoga2-coder.github.io/Fm1sampa/makerhip/) | M-VAVE FM-1 | GPL-3.0-only | A sampling-first firmware: a SAMPLE row, a guitar-style looper and the ROCK LIVE kit, with free Android apps that send samples to the FM-1 and mix songs. Built on Felucca. |
 
 Using the base? Open an issue with the "List your firmware" form. We add the link and a short
 description. Rules are in [LISTING.md](LISTING.md).
