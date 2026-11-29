@@ -28,6 +28,11 @@ For host mode:
 - Incoming channel messages and clock/start/continue/stop enter the existing MIDI
   ring with source 1 and `fm1_ms` timestamps. Drain it normally. Host input drops
   cable numbers and ignores SysEx, including update/editor commands.
+- `usb_host_raw(1)` (main loop) hands the device's input to the application instead:
+  `usb_host_rx(&packet)` returns its USB-MIDI event packets as they came, every cable
+  and SysEx too, without CIN 0 padding, from a ring of 64 (0 when none waits). A full
+  ring leaves the packet in the endpoint until there is room. `usb_host_raw(0)` drops
+  what waits and returns to the MIDI ring. Off by default; nothing changes while off.
 - With `FELUCCA_USB_HOST_NAME=1` too, `usb_host_name()` returns the connected
   device's product string (its iProduct, in the first language it lists), read once
   at enumeration after SET_CONFIGURATION: ASCII, other characters as `?`, at most 31

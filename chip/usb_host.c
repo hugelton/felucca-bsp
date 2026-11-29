@@ -60,8 +60,13 @@ static volatile uint32_t uh_raw_w, uh_raw_r;
 static volatile uint8_t uh_raw;                         /* the application takes the packets (main loop sets it) */
 static void usb_host_raw(uint32_t on)                   /* main loop: 1 raw, 0 the MIDI input as before; what waits is dropped */
 {
-    uh_raw = (uint8_t)(on != 0);
-    uh_raw_r = uh_raw_w;
+    if (on) {                                           /* empty the ring first: a packet the poll puts in after is kept */
+        uh_raw_r = uh_raw_w;
+        uh_raw = 1u;
+    } else {                                            /* stop the writer first, then drop what waits */
+        uh_raw = 0u;
+        uh_raw_r = uh_raw_w;
+    }
 }
 static int usb_host_rx(uint32_t *pkt)                   /* main loop: the oldest raw packet; 0 when none */
 {
@@ -69,6 +74,7 @@ static int usb_host_rx(uint32_t *pkt)                   /* main loop: the oldest
     if (r == uh_raw_w)
         return 0;
     *pkt = uh_raw_q[r % UH_RAW_N];
+    RING_PUBLISH();                                     /* the slot read before it is given back (as plat_midi_in) */
     uh_raw_r = r + 1u;
     return 1;
 }
