@@ -81,6 +81,18 @@
 #ifndef FELUCCA_USB_HOST_NAME
 #define FELUCCA_USB_HOST_NAME 0
 #endif
+/* FELUCCA_USB_HOST_DEVS=2 (with the host and its NAME): two MIDI devices behind the hub at once (a controller and a
+ * synth), taking turns on the one device address USB0 has (docs/USB_HOST.md "Two devices"). 1, the default: one device,
+ * as before. */
+#ifndef FELUCCA_USB_HOST_DEVS
+#define FELUCCA_USB_HOST_DEVS 1
+#endif
+#if FELUCCA_USB_HOST_DEVS != 1 && FELUCCA_USB_HOST_DEVS != 2
+#error "FELUCCA_USB_HOST_DEVS is 1 or 2"
+#endif
+#if FELUCCA_USB_HOST_DEVS > 1 && !FELUCCA_USB_HOST_NAME
+#error "FELUCCA_USB_HOST_DEVS 2 needs FELUCCA_USB_HOST_NAME: the application tells its devices apart by name"
+#endif
 #ifndef FELUCCA_CDC
 #define FELUCCA_CDC 0
 #endif
@@ -2267,7 +2279,11 @@ static int ep1_take(const uint8_t *b, uint32_t n)
 static int usb_midi_out_ready(void)
 {
 #if FELUCCA_USB_HOST
-    if (uh.on) return uh.run && uh.out_mps;
+#if FELUCCA_USB_HOST_DEVS > 1
+    if (uh.on) return uh.run && uh_d[uh.midi_to].run && uh_d[uh.midi_to].out_mps;   /* the device midi_out_q goes to */
+#else
+    if (uh.on) return uh.run && uh_d[0].out_mps;
+#endif
 #endif
     return usb.config;
 }
