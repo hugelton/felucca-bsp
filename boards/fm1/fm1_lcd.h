@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include "fm1_time.h"
 #include "fm1_lcd_hw.h"
+#include "fm1_lcd_init.h"
 
 #define FM1_LCD_WIDTH 240u
 #define FM1_LCD_HEIGHT 240u
@@ -30,7 +31,7 @@ static int fm1_lcd_done(void)
 
 static int fm1_lcd_command(uint8_t cmd, const uint8_t *data, uint32_t n)
 {
-    static uint8_t args[4];                    /* DMA reads RAM, not XIP constants */
+    static uint8_t args[14];                   /* DMA reads RAM, not XIP constants; 14: a gamma curve */
     uint32_t i;
     int rc;
     if (n > sizeof args || (n && !data))
@@ -47,18 +48,17 @@ static int fm1_lcd_command(uint8_t cmd, const uint8_t *data, uint32_t n)
 
 static int fm1_lcd_init(void)
 {
-    static const uint8_t colmod = 0x55, madctl = 0;
+    uint32_t i;
     fm1_lcd_hw_init();
     fm1_delay_ms(50);
-    if (fm1_lcd_command(0x01, 0, 0)) return -1; /* SWRESET */
-    fm1_delay_ms(150);
-    if (fm1_lcd_command(0x11, 0, 0)) return -1; /* SLPOUT */
-    fm1_delay_ms(120);
-    if (fm1_lcd_command(0x3A, &colmod, 1) ||    /* RGB565 */
-        fm1_lcd_command(0x36, &madctl, 1) ||    /* top-left, RGB */
-        fm1_lcd_command(0x21, 0, 0) ||         /* IPS inversion */
-        fm1_lcd_command(0x13, 0, 0) ||         /* normal mode */
-        fm1_lcd_command(0x29, 0, 0))           /* display on */
+    for (i = 0; i < sizeof FM1_LCD_INIT / sizeof FM1_LCD_INIT[0]; i++) {   /* the panel's setup (fm1_lcd_init.h) */
+        const fm1_lcd_init_t *r = &FM1_LCD_INIT[i];
+        if (r->cmd == FM1_LCD_INIT_DELAY)
+            fm1_delay_ms(r->len);
+        else if (fm1_lcd_command(r->cmd, r->data, r->len))
+            return -1;
+    }
+    if (fm1_lcd_command(0x29, 0, 0))           /* display on */
         return -1;
     fm1_lcd_baud(4);
     return 0;
