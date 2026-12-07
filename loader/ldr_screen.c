@@ -185,17 +185,17 @@ static void ldr_screen_init(void)
     uint32_t i, k;
     fm1_lcd_hw_init();                              /* pins, backlight on, SPI1 */
     fm1_delay_ms(20);
-    for (i = 0; i < sizeof FM1_LCD_INIT / sizeof FM1_LCD_INIT[0]; i++) {   /* the panel's setup */
-        const fm1_lcd_init_t *r = &FM1_LCD_INIT[i];
-        if (r->cmd == FM1_LCD_INIT_DELAY) {
-            fm1_delay_ms(r->len);
+    for (i = 0; i < sizeof FM1_LCD_INIT; i += 2u + FM1_LCD_INIT[i + 1u]) {   /* the panel's setup */
+        const uint8_t *c = &FM1_LCD_INIT[i];
+        if (c[0] == FM1_LCD_INIT_WAIT) {
+            fm1_delay_ms(c[2]);
             continue;
         }
-        scr_cmd(r->cmd);
-        for (k = 0; k < r->len; k++)                /* to RAM first: the SPI DMA reads RAM only */
-            scr_small[k] = r->data[k];
-        if (r->len)
-            scr_data(scr_small, r->len);
+        scr_cmd(c[0]);
+        for (k = 0; k < c[1]; k++)                  /* to RAM first: the SPI DMA reads RAM only */
+            scr_small[k] = c[2u + k];
+        if (c[1])
+            scr_data(scr_small, c[1]);
     }
     scr_fill(0, 0, 240, 240, SCR_BG);
     scr_lines("UPDATING", "DO NOT UNPLUG", 1);

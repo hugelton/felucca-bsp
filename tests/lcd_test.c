@@ -70,14 +70,18 @@ int main(void)
         k += events[i].n;
     }
     assert(k == sizeof wire && !memcmp(sent, wire, sizeof wire));
-    for (i = 0, k = 0; i < sizeof FM1_LCD_INIT / sizeof FM1_LCD_INIT[0]; i++) {   /* each command its own transfer */
-        const fm1_lcd_init_t *r = &FM1_LCD_INIT[i];
-        if (r->cmd == FM1_LCD_INIT_DELAY)
+    for (i = 0, k = 0; i < sizeof FM1_LCD_INIT; i += 2u + FM1_LCD_INIT[i + 1u]) {   /* each command its own transfer */
+        const uint8_t *c = &FM1_LCD_INIT[i];
+        assert(i + 2u + c[1] <= sizeof FM1_LCD_INIT && c[1] <= 14u);    /* (the stream ends on a record's end) */
+        if (c[0] == FM1_LCD_INIT_WAIT) {
+            assert(c[1] == 1u);
             continue;
-        expect(k++, &r->cmd, 1);
-        if (r->len)
-            expect(k++, r->data, r->len);
+        }
+        expect(k++, &c[0], 1);
+        if (c[1])
+            expect(k++, c + 2, c[1]);
     }
+    assert(i == sizeof FM1_LCD_INIT);
     expect(k++, (uint8_t[]){ 0x29 }, 1);
     assert(count == k);
     init_count = count;

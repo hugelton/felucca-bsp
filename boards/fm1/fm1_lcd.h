@@ -51,11 +51,11 @@ static int fm1_lcd_init(void)
     uint32_t i;
     fm1_lcd_hw_init();
     fm1_delay_ms(50);
-    for (i = 0; i < sizeof FM1_LCD_INIT / sizeof FM1_LCD_INIT[0]; i++) {   /* the panel's setup (fm1_lcd_init.h) */
-        const fm1_lcd_init_t *r = &FM1_LCD_INIT[i];
-        if (r->cmd == FM1_LCD_INIT_DELAY)
-            fm1_delay_ms(r->len);
-        else if (fm1_lcd_command(r->cmd, r->data, r->len))
+    for (i = 0; i < sizeof FM1_LCD_INIT; i += 2u + FM1_LCD_INIT[i + 1u]) {   /* the panel's setup (fm1_lcd_init.h) */
+        const uint8_t *c = &FM1_LCD_INIT[i];
+        if (c[0] == FM1_LCD_INIT_WAIT)
+            fm1_delay_ms(c[2]);
+        else if (fm1_lcd_command(c[0], c + 2, c[1]))
             return -1;
     }
     if (fm1_lcd_command(0x29, 0, 0))           /* display on */
