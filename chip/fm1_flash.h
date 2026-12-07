@@ -284,8 +284,11 @@ static RAMFN_LDR int fl_erase4k_end_ram(const fl_saved_t *s, uint32_t issued, ui
 #define FLS_ERASE(off) do { fl_cs(0); fl_tx(0x20); fl_addr(off); fl_cs(1); } while (0)
 #define FLS_CMD(c)  do { fl_cs(0); fl_tx((uint8_t)(c)); fl_cs(1); } while (0)
 #define FLS_INVAL(off) fl_inval(off, 4096u)
+#ifndef FLS_GAP_HOOK                               /* the caller's work between two windows (main loop, the flash idle) */
+#define FLS_GAP_HOOK() ((void)0)
+#endif
 #ifndef FLS_GAP                                    /* between two windows, the interrupts on and the XIP back */
-#define FLS_GAP()   do { uint32_t g0 = T4_CNT; while (T4_CNT - g0 < 20u * 24u) ; } while (0)   /* 20 us */
+#define FLS_GAP()   do { uint32_t g0 = T4_CNT; while (T4_CNT - g0 < 20u * 24u) ; FLS_GAP_HOOK(); } while (0)   /* 20 us */
 #endif
 #define FLS_WINDOW_FN fl_erase_window
 #include "fm1_flash_slice.h"
