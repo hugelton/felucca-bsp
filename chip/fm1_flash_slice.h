@@ -21,6 +21,7 @@
  *   FLS_SR1()          status register 1 (05h): bit 0 WIP, bit 1 WEL
  *   FLS_SR2()          status register 2 (35h): bits 2 / 7 SUS1 / SUS2 (S10 / S15)
  *   FLS_ERASE(off)     20h + address
+ *   FLS_PROG(off, src, n)  02h + address + n bytes (a page program: fls_job_t n > 0)
  *   FLS_CMD(c)         a one-byte command (06h WREN, 75h suspend, 7Ah resume)
  *   FLS_INVAL(off)     drop the sector's cache lines
  * Everything in fls_window runs with the XIP off (inlined into a .ram_text function, fm1_flash.h fl_erase_window_ram):
@@ -46,6 +47,9 @@
 #define FLS_SLICES_MAX 200u         /* windows before the rest is waited out in one (200 ms of erase time) */
 #endif
 #define FLS_TPU 24u                 /* ticks per us */
+#ifndef FLS_PROG
+#error "fm1_flash_slice.h: FLS_PROG(off, src, n) (02h + address + n bytes) is the caller's, as FLS_ERASE"
+#endif
 
 enum { FLS_START = 0, FLS_RESUME = 1 };
 enum { FLS_DONE = 0, FLS_SUSPENDED = 1, FLS_HELD = 2 };   /* (< 0: errors, as fl_erase4k_ram's) */
@@ -58,6 +62,11 @@ typedef struct {
     uint32_t windows;               /* windows taken */
     uint8_t held;                   /* a window waited the erase out (no suspend, or FLS_SLICES_MAX) */
     uint8_t nosus;                  /* suspends whose WIP cleared without a SUS bit */
+    const uint8_t *src;             /* n > 0: a page program of src's n bytes (FLS_PROG, 02h: in RAM, one page, no
+                                     * wrap) in place of the erase, suspended and resumed the same way (P25Q80H §10.36:
+                                     * 75h suspends a program as an erase; a whole page held the interrupts ~2 ms,
+                                     * USB audio's packets missed, 2026-12-08) */
+    uint32_t n;
 } fls_job_t;
 
 /* one window, the XIP off: START issues the erase, RESUME resumes it; then the erase runs for slice_us at most and
@@ -82,9 +91,13 @@ FLS_INL int fls_window(uint32_t off, uint32_t op, fls_job_t *j)
         if (start) {                            /* WREN sent: WEL set, then the erase */
             if (!(sr & 2u))
                 return -3;
-            FLS_ERASE(off);
+            if (j->n)
+                FLS_PROG(off, j->src, j->n);   /* (its bytes sent count in the window: t from its start) */
+            else {
+                FLS_ERASE(off);
+                t = FLS_NOW();
+            }
             start = 0;
-            t = FLS_NOW();
             continue;
         }
         if (phase == FLS_W_HOLD && !j->held) {

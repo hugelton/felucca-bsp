@@ -282,6 +282,8 @@ static RAMFN_LDR int fl_erase4k_end_ram(const fl_saved_t *s, uint32_t issued, ui
 #define FLS_SR1()   fl_rdsr(0x05)
 #define FLS_SR2()   fl_rdsr(0x35)
 #define FLS_ERASE(off) do { fl_cs(0); fl_tx(0x20); fl_addr(off); fl_cs(1); } while (0)
+#define FLS_PROG(off, src, n) do { uint32_t pi_; fl_cs(0); fl_tx(0x02); fl_addr(off); \
+                                   for (pi_ = 0; pi_ < (n); pi_++) fl_tx((src)[pi_]); fl_cs(1); } while (0)
 #define FLS_CMD(c)  do { fl_cs(0); fl_tx((uint8_t)(c)); fl_cs(1); } while (0)
 #define FLS_INVAL(off) fl_inval(off, 4096u)
 #ifndef FLS_GAP_HOOK                               /* the caller's work between two windows (main loop, the flash idle) */
@@ -296,7 +298,8 @@ static RAMFN_LDR int fl_erase4k_end_ram(const fl_saved_t *s, uint32_t issued, ui
 static RAMFN int fl_erase_window_ram(uint32_t off, uint32_t op, fls_job_t *j)
 {
     fl_saved_t s; int rc;
-    if (!FL_WRITE_OK(off, 0x1000u) || (off & 0xFFFu))
+    if (j->n ? !FL_WRITE_OK(off, j->n) || j->n > 256u || ((off & 0xFFu) + j->n) > 256u   /* (a page program: one page) */
+             : !FL_WRITE_OK(off, 0x1000u) || (off & 0xFFFu))
         return FL_ERR_RANGE;
     { int e = fl_enter(&s); if (e) return e; }
     rc = fls_window(off, op, j);

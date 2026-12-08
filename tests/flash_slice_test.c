@@ -21,7 +21,8 @@ static struct {
     uint32_t last;                  /* the time the model was last advanced */
     uint8_t busy, suspended, wel, erased, sus_pending;
     uint32_t sus_at;                /* when a requested suspend takes effect */
-    uint32_t suspends, resumes, resumes_idle, erases, invals;
+    uint32_t suspends, resumes, resumes_idle, erases, invals, progs;
+    uint32_t prog_n;                /* the last page program's bytes */
 } nor;
 
 static void nor_advance(void)
@@ -73,6 +74,15 @@ static void erase_cmd(uint32_t off)
         return;
     nor.busy = 1; nor.erased = 0; nor.erase_done = 0; nor.wel = 0; nor.erases++;
 }
+static void prog_cmd(uint32_t off, const uint8_t *src, uint32_t n)   /* (a page program: busy as an erase, its time) */
+{
+    (void)off;
+    (void)src;
+    tick(1);
+    if (!nor.wel || nor.busy)
+        return;
+    nor.busy = 1; nor.erased = 0; nor.erase_done = 0; nor.wel = 0; nor.progs++; nor.prog_n = n;
+}
 static void nor_cmd(uint32_t c)
 {
     tick(1);
@@ -98,6 +108,7 @@ static void nor_cmd(uint32_t c)
 #define FLS_SR1() sr1()
 #define FLS_SR2() sr2()
 #define FLS_ERASE(off) erase_cmd(off)
+#define FLS_PROG(off, src, n) prog_cmd(off, src, n)
 #define FLS_CMD(c) nor_cmd(c)
 #define FLS_INVAL(off) ((void)(off), nor.invals++)
 
@@ -196,6 +207,38 @@ int main(void)
     rc = run(M_STUCK, 8000, FLS_SLICE_US);
     CHECK(rc == -4 && job.held && silenced(), "never ready: rc %d", rc);
     CHECK(job.windows == FLS_SLICES_MAX + 1u, "never ready: %u windows", job.windows);
+
+    /* a page program in windows as an erase (fls_job_t n): a whole page ~2 ms on the FM-1 held the interrupts off,
+     * USB audio's 1 ms packets missed (2026-12-08). Done, never left suspended, no window much past the slice */
+    {
+        static const uint8_t page[256];
+        static const uint32_t slices[2] = {400u, FLS_SLICE_US};
+        for (int k = 0; k < 2; k++) {
+            memset(&nor, 0, sizeof nor);
+            nor.mode = M_NORMAL;
+            nor.erase_need = 2073u * 24u;
+            win_max_us = gaps = 0;
+            memset(&job, 0, sizeof job);
+            job.slice_us = slices[k];
+            job.src = page;
+            job.n = 256u;
+            rc = fls_erase(0x97000u, &job);
+            CHECK(rc == 0 && nor.erased && !nor.busy && !nor.suspended && nor.progs == 1u && nor.erases == 0u &&
+                  nor.prog_n == 256u, "program: rc %d done %d susp %d progs %u erases %u", rc, nor.erased,
+                  nor.suspended, nor.progs, nor.erases);
+            CHECK(win_max_us <= slices[k] + 60u && !job.held, "program: longest window %u us held %d", win_max_us, job.held);
+            printf("2 ms page program, %u us slices: %u windows, longest %u us\n", slices[k], job.windows, win_max_us);
+        }
+        memset(&nor, 0, sizeof nor);             /* a part that ignores 75h on a program: one window waits it out */
+        nor.mode = M_NO_SUSPEND;
+        nor.erase_need = 2073u * 24u;
+        memset(&job, 0, sizeof job);
+        job.slice_us = 400u;
+        job.src = page;
+        job.n = 256u;
+        rc = fls_erase(0x97000u, &job);
+        CHECK(rc == 0 && nor.erased && job.windows == 1u && job.held, "program, no suspend: rc %d windows %u", rc, job.windows);
+    }
 
     printf(fails ? "flash_slice_test: %d FAILED\n" : "flash_slice_test: all passed\n", fails);
     return fails != 0;

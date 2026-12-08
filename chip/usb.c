@@ -514,7 +514,8 @@ static struct {
     ua_smp_t last[UA_CH];        /* the last frame sent, repeated on an underrun */
 #endif
     uint32_t starts, pkts, frames;               /* frames in packets sent from the ring */
-    uint32_t underruns, overruns, missed;        /* glitches: ring empty (repeat), ring full (drop), no packet ready */
+    uint32_t underruns, overruns, missed;        /* glitches: ring empty (repeat), ring full (drop), no packet ready */                 /* (measuring) the last packet's queueing time, those queued 1.2 ms
+                                                 * and more after the one before, the longest such interval (us) */
 #if !UA_IN_PLAIN
     uint32_t ovr_pend;                           /* blocks dropped, ring full: overruns once the host takes a packet again
                                                   * (a gap in its recording); let go when it stalls or the stream changes
