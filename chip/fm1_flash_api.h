@@ -67,6 +67,9 @@ static int fl_erase4k(uint32_t off, uint32_t *took_us)
 #ifndef FL_ERASE_HELD                              /* an erase that held the interrupts off for the whole of it */
 #define FL_ERASE_HELD() ((void)0)
 #endif
+#ifndef FLS_SLICE_NOW
+#define FLS_SLICE_NOW() FLS_SLICE_US                /* (the caller's choice now: fm1-base's shorter while USB audio is taken) */
+#endif
 static int fl_erase_window(uint32_t off, uint32_t op, fls_job_t *j)
 {
     uint32_t f, t;
@@ -90,9 +93,19 @@ static int fl_blank_xip(uint32_t off)              /* the sector reads all 0xFF 
             return 0;
     return 1;
 }
+static int fl_erase4k_sliced(uint32_t off, uint32_t *took_us, int32_t *quiet, uint32_t quiet_n);
+/* a stepped erase (its windows the caller's: fl_erase_window) ended: one that took more than a window and is not seen
+ * blank through the plain window erased again whole, as fl_erase4k_sliced does. 0 or an error */
+static int fl_erase_stepped_end(uint32_t off, const fls_job_t *j)
+{
+    uint32_t took;
+    if (j->windows > 1u && !((SFCENC_CON & 2u) && off >= FM1_FLASH_PLAIN_LO && fl_blank_xip(off)))
+        return fl_erase4k_sliced(off, &took, 0, 0);
+    return 0;
+}
 static int fl_erase4k_sliced(uint32_t off, uint32_t *took_us, int32_t *quiet, uint32_t quiet_n)
 {
-    fls_job_t j = { FLS_SLICE_US, quiet, quiet_n, 0, 0, 0, 0 };   /* (volatile: the DMA reads it) */
+    fls_job_t j = { FLS_SLICE_NOW(), quiet, quiet_n, 0, 0, 0, 0 };   /* (volatile: the DMA reads it) */
     int rc;
     if (!FL_WRITE_OK(off, 0x1000u) || (off & 0xFFFu))
         return FL_ERR_RANGE;
@@ -175,7 +188,7 @@ static int fl_write_sliced(uint32_t off, const uint8_t *src_ram, uint32_t n)
         if (chunk > n) chunk = n;
         if (chunk > FLS_PROG_CHUNK) chunk = FLS_PROG_CHUNK;
         {
-            fls_job_t j = { FLS_SLICE_US, 0, 0, 0, 0, 0, 0, src_ram, chunk };
+            fls_job_t j = { FLS_SLICE_NOW(), 0, 0, 0, 0, 0, 0, src_ram, chunk };
             rc = fls_erase(off, &j);
             if (j.held)
                 FL_ERASE_HELD();
