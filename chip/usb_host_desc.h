@@ -6,6 +6,7 @@
  * tests include it alone).
  *   uh_parse_midi   a configuration descriptor -> the first MIDI 1.0 streaming alternate setting with usable
  *                   IN and/or OUT endpoints (an output-only synth is usable too)
+ *   uh_parse_audio_in / _out   the first usable isochronous audio stream, to the host / from it
  *   uh_midi_ok      one USB-MIDI event packet -> 1 when it is a channel message or a clock / transport byte */
 #pragma once
 #include <stdint.h>
@@ -72,6 +73,57 @@ static int uh_parse_midi(const uint8_t *d, uint32_t len, uh_midi_t *m)
     }
     return m->found;
 }
+
+/* an audio streaming interface's alternate setting with an isochronous IN data endpoint (a device's audio to the host:
+ * a Digitone II's 0x83 at full speed, 48 kHz, 2 x 32 bit, its IF2 alt 1) */
+typedef struct {
+    uint8_t found;
+    uint8_t iface, alt, ep;      /* the interface, its alternate setting, the endpoint number (no direction bit) */
+    uint8_t sub, ch;             /* bytes a sample (2, 3 or 4) and channels (1 or 2) */
+    uint16_t mps;
+} uh_audio_t;
+
+/* d / len: a configuration descriptor as read; 1 with the first usable alternate setting whose isochronous data
+ * endpoint goes the way asked (in: to the host; else from it). UAC 1 or 2; a feedback endpoint, a sample size or
+ * channel count it cannot take: not usable */
+static int uh_parse_audio(const uint8_t *d, uint32_t len, uh_audio_t *a, int in)
+{
+    uint32_t i = 0;
+    uint8_t as = 0, uac2 = 0, iface = 0, alt = 0, sub = 0, ch = 0;
+    *a = (uh_audio_t){0};
+    while (i + 2u <= len) {
+        uint32_t l = d[i];
+        if (l < 2u || i + l > len)
+            break;
+        if (d[i + 1] == 4u && l >= 9u) {                /* an interface: audio streaming (class 1, subclass 2)? */
+            as = d[i + 5] == 1u && d[i + 6] == 2u;
+            uac2 = d[i + 7] == 0x20u;
+            iface = d[i + 2], alt = d[i + 3], sub = ch = 0;
+        } else if (as && d[i + 1] == 0x24u && l >= 6u) {
+            if (d[i + 2] == 1u && uac2 && l >= 11u)
+                ch = d[i + 10];                         /* UAC2 AS general: bNrChannels */
+            else if (d[i + 2] == 2u && uac2)
+                sub = d[i + 4];                         /* UAC2 format type I: bSubslotSize */
+            else if (d[i + 2] == 2u && l >= 7u)
+                ch = d[i + 4], sub = d[i + 5];          /* UAC1 format type I: bNrChannels, bSubframeSize */
+        } else if (as && d[i + 1] == 5u && l >= 7u) {
+            uint8_t ea = d[i + 2], at = d[i + 3];
+            uint16_t mps = (uint16_t)(d[i + 4] | (d[i + 5] & 7u) << 8);
+            if (!(ea & 0x80u) == !in && (at & 3u) == 1u && ((at >> 4) & 3u) != 1u && (ea & 15u) && sub >= 2u && sub <= 4u &&
+                ch >= 1u && ch <= 2u && mps >= (uint16_t)(sub * ch)) {
+                a->found = 1;
+                a->iface = iface, a->alt = alt, a->ep = ea & 15u;
+                a->sub = sub, a->ch = ch, a->mps = mps;
+                return 1;
+            }
+        }
+        i += l;
+    }
+    return 0;
+}
+
+static int uh_parse_audio_in(const uint8_t *d, uint32_t len, uh_audio_t *a) { return uh_parse_audio(d, len, a, 1); }
+static int uh_parse_audio_out(const uint8_t *d, uint32_t len, uh_audio_t *a) { return uh_parse_audio(d, len, a, 0); }
 
 /* A USB-MIDI event packet: cable / CIN, then the MIDI bytes. Channel messages (CIN 8..E whose status matches)
  * and the one-byte clock, start, continue and stop are passed on; SysEx and everything else is not: a

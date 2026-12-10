@@ -17,6 +17,7 @@
 enum { KBD, HUB, STICK, SYN, NDEV };   /* SYN: a second MIDI device (the two-device tests) */
 typedef struct {
     uint8_t addr, cfg, alt, present, in_default;
+    uint8_t out_alt;                    /* the synth: its playback interface's (1) alternate; alt is its capture's (2) */
     uint8_t cls, mps0;
     const uint8_t *cfgd;
     uint16_t cfglen;
@@ -70,7 +71,16 @@ static void build_syn_cfg(void)
     uint32_t n = 9u;
     memcpy(syn_cfg, kbd_cfg, 9);
     memcpy(syn_cfg + n, ac, sizeof ac), n += sizeof ac;
-    memset(syn_cfg + n, 0, 233), syn_cfg[n] = 233, syn_cfg[n + 1] = 0x24, n += 233;
+    /* the Digitone II's full-speed audio streaming interfaces (dn2-wishes usb-fs-audio.md section 4): IF1 alt 1, its
+     * playback (OUT 0x03 and its feedback IN 0x82, both to be passed over), IF2 alt 1, its capture (IN 0x83) */
+    static const uint8_t as[] = {
+        9, 4, 1, 1, 2, 1, 2, 0x20, 0,  0x10, 0x24, 1, 3, 0, 1, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0,  6, 0x24, 2, 1, 4, 0x20,
+        7, 5, 0x03, 5, 0x88, 1, 1,  8, 0x25, 1, 0, 0, 0, 0, 0,  7, 5, 0x82, 0x11, 3, 0, 1,
+        9, 4, 2, 1, 1, 1, 2, 0x20, 0,  0x10, 0x24, 1, 6, 0, 1, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0,  6, 0x24, 2, 1, 4, 0x20,
+        7, 5, 0x83, 0x25, 0x88, 1, 1,  8, 0x25, 1, 0, 0, 0, 0, 0};
+    memset(syn_cfg + n, 0, 233 - sizeof as), syn_cfg[n] = (uint8_t)(233 - sizeof as), syn_cfg[n + 1] = 0x24;
+    n += 233 - sizeof as;
+    memcpy(syn_cfg + n, as, sizeof as), n += sizeof as;
     memcpy(syn_cfg + n, kbd_cfg + 27, (size_t)kbd_cfg_len - 27u), n += kbd_cfg_len - 27u;   /* (the keyboard's IF1 on) */
     assert(n == sizeof syn_cfg);
     syn_cfg[2] = (uint8_t)n, syn_cfg[3] = (uint8_t)(n >> 8), syn_cfg[4] = 3;
@@ -120,6 +130,10 @@ static uint32_t syn_head, syn_tail;
 static uint8_t check_faddr;             /* two devices: FADDR never changes with a transaction outstanding */
 static uint8_t tx_faddr[3];             /* the address an OUT went to (EP1, EP2) */
 static uint32_t nak_timeouts;           /* the model's bulk NAK limits reached */
+static uint32_t iso_pkts, iso_ramp;     /* the synth's isochronous IN packets on EP4: 48 frames each, a ramp */
+static uint32_t iso_out_pkts, iso_out_bad, iso_out_frames;   /* the synth's isochronous OUT packets (EP4 TX), wrong ones */
+static int32_t iso_out_last;            /* the last frame's L sample (16 bit) as it came */
+static uint32_t iso_out_steps, iso_out_back;   /* frames with L moving up, frames with L going down (the ramp's wrap) */
 
 static dev_t_ *by_addr(uint8_t a)
 {
@@ -203,7 +217,10 @@ static int answer(dev_t_ *d, const uint8_t *s)
         d->cfg = (uint8_t)val;
         d->seen_set_cfg++;
     } else if (rt == 0x01 && rq == 11) {
-        d->alt = (uint8_t)val;
+        if (d == &dev[SYN] && idx == 1u)
+            d->out_alt = (uint8_t)val;
+        else
+            d->alt = (uint8_t)val;
         d->seen_set_if++;
     } else if (rt == 0x23 && rq == 3 && d->ports) {
         int c = hub_port_dev(d, idx);
@@ -292,6 +309,7 @@ static void mock_write(uint32_t r, uint32_t v)
             uint32_t k;
             for (k = 1; k <= 2u; k++)
                 assert(!(regs[k][17] & 1u) && ((regs[k][20] & 0x21u) != 0x20u));
+            assert((regs[4][20] & 0x21u) != 0x20u);    /* nor the audio's IN on EP4 */
         }
         common[r] = (uint8_t)v;
     } else if (index_reg == 0 && r == 17 && ep_radr[0]) { /* EP0 CSR, host (the host code gave EP0 its buffer) */
@@ -333,6 +351,42 @@ static void mock_write(uint32_t r, uint32_t v)
         if (v & 0x40u) tx_toggle_clears++;
         if (v & 1u) tx_faddr[index_reg] = common[0];
         regs[index_reg][17] = v & 1u ? 3u : 0u;       /* TXPKTRDY/FIFONotEmpty until an explicit ACK */
+    } else if (index_reg == 4 && r == 17) {             /* EP4 TX: the synth's playback, if it streams */
+        if (v & 1u) {
+            dev_t_ *d = by_addr(common[0]);
+            const uint8_t *q = ep_tadr[4];
+            const uint32_t n = ep_cnt[4];
+            if (d == &dev[SYN] && d->out_alt == 1 && (regs[4][24] & 0x3Fu) == 0x13u && q && n % 8u == 0u && n &&
+                n <= 392u) {
+                for (uint32_t k = 0; k < n; k += 8u) {  /* 2 x 32 bit, the 16-bit sample in the top half */
+                    const int32_t l = (int16_t)(q[k + 2] | q[k + 3] << 8), rr = (int16_t)(q[k + 6] | q[k + 7] << 8);
+                    assert(q[k] == 0 && q[k + 1] == 0 && rr + l >= -1 && rr + l <= 0);   /* (R = -L: the shift
+                                                         * rounds a negative step down, 1 off) */
+                    if (l > iso_out_last) iso_out_steps++;
+                    else if (l < iso_out_last) iso_out_back++;
+                    iso_out_last = l;
+                }
+                iso_out_pkts++;
+                iso_out_frames += n / 8u;
+            } else {
+                iso_out_bad++;
+            }
+        }
+        regs[4][17] = 0;                                /* (sent in its frame; nothing kept) */
+    } else if (index_reg == 4 && r == 20 && v == 0x20) {   /* EP4 ReqPkt: the synth's capture, if it streams */
+        dev_t_ *d = by_addr(common[0]);
+        if (d == &dev[SYN] && d->alt == 1 && (regs[4][26] & 0x3Fu) == 0x13u && ep_radr[4]) {
+            uint8_t *o = ep_radr[4];
+            for (uint32_t k = 0; k < 48u; k++, iso_ramp++) {
+                uint32_t l = (iso_ramp & 0x3FFFu) << 16, rr = (uint32_t)-(int32_t)l;
+                memcpy(o + 8u * k, &l, 4), memcpy(o + 8u * k + 4u, &rr, 4);
+            }
+            regs[4][22] = (uint8_t)384u, regs[4][23] = 384u >> 8;
+            regs[4][20] = 1;
+            iso_pkts++;
+        } else {
+            regs[4][20] = 0x08;                         /* (no answer to an isochronous IN: an error) */
+        }
     } else if ((index_reg == 1 || index_reg == 2) && r == 20) {
         if (v == 0x20) {
             regs[index_reg][20] = 0x20;
@@ -349,6 +403,7 @@ static void mock_write(uint32_t r, uint32_t v)
         regs[index_reg][r] = (uint8_t)v;
     }
 }
+static uint32_t model_ms(void);         /* the host code's clock (fm1_ms, declared with it below) */
 static uint8_t last_read;
 static void mock_rd(uint32_t r) { last_read = (uint8_t)r; }
 static uint32_t mock_dt(void)
@@ -356,6 +411,8 @@ static uint32_t mock_dt(void)
     uint32_t r = last_read;
     if (r == 15)
         return devctl_ls ? 0x20u : 0x40u;
+    if (r == 12 || r == 13)                             /* FRAME: a USB frame a ms of the model's clock */
+        return r == 12 ? model_ms() & 0xFFu : (model_ms() >> 8) & 7u;
     return r < 16 ? common[r] : regs[index_reg][r];
 }
 static void mock_enable(uint32_t eps) { (void)eps; }
@@ -380,6 +437,7 @@ static void fm1_delay_ms(uint32_t ms) { (void)ms; }
 #define fm1_usb_ep0_send mock_ep0_send
 #define fm1_usb_ep0_buf mock_ep0_buf
 #define fm1_usb_ep4_rxbuf(p) mock_rxbuf(4, p)
+#define fm1_usb_ep4_txbuf(p) mock_txbuf(4, p)
 #define fm1_usb_ep4_send(p, n) mock_send(4, p, n)
 #define fm1_usb_rx_sync mock_nop
 #define fm1_usb_sie_on mock_one
@@ -432,6 +490,7 @@ const char *test_serial_fn(void) { return "0123456789ABCDEF"; }   /* FELUCCA_USB
 #define FELUCCA_USB_SERIAL_FN test_serial_fn
 #endif
 #include "../chip/usb.c"
+static uint32_t model_ms(void) { return fm1_ms; }
 
 /* ------------------------------------------- the device's descriptors --- */
 /* The configuration descriptor read as a host reads it: the interfaces in order, the audio control header's
@@ -1345,6 +1404,16 @@ static void run_ms(uint32_t ms)         /* TIMER5 and the main loop for `ms`, th
         for (uint32_t ep = 1; ep <= 2u; ep++)
             if (regs[ep][17] & 1u)
                 ack_ep(ep);
+#if FELUCCA_USB_HOST_AUDIO
+        for (uint32_t q = 0; q < 9u; q++) {             /* (TIMER5's other ticks in the frame, as on the FM-1: the audio
+                                                         * service at 10 kHz, which shares the frame with the other device;
+                                                         * the devices ACK an OUT within the tick, as a bus does in ~50 us) */
+            usb_host_audio_nested();
+            for (uint32_t ep = 1; ep <= 2u; ep++)
+                if (regs[ep][17] & 1u)
+                    ack_ep(ep);
+        }
+#endif
         if (!(t % 20u))
             usb_host_task(fm1_ms);
     }
@@ -1362,8 +1431,8 @@ static void test_two_devices(void)
     check_faddr = isr_in_waits = 1;
     host_on();
     assert(enumerate());
-    for (i = 0; i < 40 && !(usb_host_dev_up(0) && usb_host_dev_up(1)); i++)
-        run_ms(20);
+    for (i = 0; i < 2500 && !(usb_host_dev_up(0) && usb_host_dev_up(1)); i++)
+        run_ms(20);                                     /* (the synth's audio in: a hub port every 10 s, 40 s for all) */
     assert(usb_host_dev_up(0) && usb_host_dev_up(1));
     s = strcmp(usb_host_name_dev(0), "Test Synth") == 0 ? 0u : 1u;   /* the synth's port is scanned first */
     k = s ^ 1u;
@@ -1379,7 +1448,29 @@ static void test_two_devices(void)
     run_ms(20);
     while (usb_host_rx_dev(k, &p)) { assert((p & 0xFFFFu) == 0x3C99u); got_k++; }
     while (usb_host_rx_dev(s, &p)) { assert(p == 0x00F8000Fu); got_s++; }
+    fprintf(stderr, "two devices: keys %u synth %u, turns k %u pkts k %u ev k %u, cuts k %u s %u late k %u s %u\n", (unsigned)got_k, (unsigned)got_s, (unsigned)uh_d[k].turns, (unsigned)uh_d[k].pkts, (unsigned)uh_d[k].events,
+            (unsigned)uh_d[k].stuck, (unsigned)uh_d[s].stuck, (unsigned)uh_d[k].late, (unsigned)uh_d[s].late);
     assert(got_k == 5 && got_s == 5);
+    {                                                   /* the in measure: the keys' 5 notes counted, in packets with data */
+        uint32_t o[15];
+        usb_host_dev_outs(k, o);
+        fprintf(stderr, "in measure: on %u off %u empty %u zero %u data %u last_n %u last 0x%08x\n", (unsigned)o[3],
+                (unsigned)o[4], (unsigned)o[7], (unsigned)o[8], (unsigned)o[9], (unsigned)o[10], (unsigned)o[11]);
+        assert(o[3] + o[4] == 5u && o[9] >= 5u && o[7] == 0u && (o[11] & 0xFFFFu) == 0x3C99u);
+    }
+    {                                                   /* raw 2: only the synth's SysEx raw (the Digitone's live channel
+                                                         * answers), its clock to the MIDI input as before */
+        const uint32_t w0 = mi_w;
+        uint32_t sx = 0;
+        usb_host_raw_dev(s, 2);
+        push_syn(0x3C7DF004u);                          /* CIN 4: F0 7D 3C, three bytes going on */
+        push_syn(0x0000F80Fu);                          /* CIN F: the clock */
+        push_syn(0x0000F705u);                          /* CIN 5: F7, the end */
+        run_ms(40);
+        while (usb_host_rx_dev(s, &p)) { assert(p == 0x3C7DF004u || p == 0x0000F705u); sx++; }
+        assert(sx == 2 && mi_w - w0 == 1u);
+        usb_host_raw_dev(s, 1);
+    }
     usb_host_midi_to(s);                                 /* the firmware's MIDI output (the clock) to the synth */
     wire_n = 0;
     for (i = 0; i < 8; i++) {
@@ -1395,13 +1486,184 @@ static void test_two_devices(void)
     assert(to_s == 8 && to_k == 8 && mo_r == mo_w);
     for (c = 0; c < 2; c++) {
         usb_host_dev_counts(c, &turns, &naks, &stuck, &pkts);
+#if FELUCCA_USB_HOST_AUDIO
+        assert(turns > 10);                             /* (the synth's audio shares the frames: its frame start cuts
+                                                         * the keys' turn, the keys' turn starts by cutting its MIDI IN) */
+#else
         assert(turns > 10 && naks > 5 && !stuck);
+#endif
     }
     assert(nak_timeouts > 10);
+#if FELUCCA_USB_HOST_AUDIO
+    {
+        uint32_t a[31], in0, out0, kt0;                 /* the controller beside it: the audio goes on, both ways, every
+                                                         * frame, and the keys have a turn in every frame too */
+        usb_host_audio_counts(a);
+        assert(a[0] && dev[SYN].alt == 1 && dev[SYN].out_alt == UHO_ON && uho.on == UHO_ON);
+        in0 = iso_pkts, out0 = iso_out_pkts, kt0 = uh_d[k].turns;
+        run_ms(500);
+        usb_host_audio_counts(a);
+        assert(a[29] <= 2u);                            /* no gap in the stream beside the keys (ms) */
+        fprintf(stderr, "two devices + audio: in %u out %u keys' turns %u in 500 ms, stale %u errs %u waited %u\n",
+                (unsigned)(iso_pkts - in0), (unsigned)(iso_out_pkts - out0), (unsigned)(uh_d[k].turns - kt0),
+                (unsigned)a[8], (unsigned)a[3], (unsigned)a[7]);
+        assert(iso_pkts - in0 >= 495u && (!UHO_ON || iso_out_pkts - out0 >= 495u) && !iso_out_bad && !a[8] && !a[3]);
+        assert(uh_d[k].turns - kt0 >= 495u);
+        {                                               /* no packet under the other device's address; the device whose
+                                                         * turn it is not has its IN parked on endpoint 15 */
+            uint32_t ok_[15], os_[15];
+            usb_host_dev_outs(k, ok_);
+            usb_host_dev_outs(s, os_);
+            assert(ok_[13] == 0u && os_[13] == 0u);
+            assert((regs[(uh.cur ^ 1u) + 1u][26] & 15u) == 15u && (regs[uh.cur + 1u][26] & 15u) != 15u);
+        }
+        {                                               /* the hand-over's measure: every frame handed, the OUT gone at
+                                                         * once (the model sends it as it is written); mode 1 the same */
+            uint32_t h[25];
+            usb_host_audio_share(-1, h);
+            fprintf(stderr, "share: in_at %u %u %u %u %u %u %u %u %u %u\n", (unsigned)h[5], (unsigned)h[6], (unsigned)h[7], (unsigned)h[8], (unsigned)h[9], (unsigned)h[10], (unsigned)h[11], (unsigned)h[12], (unsigned)h[13], (unsigned)h[14]);
+            fprintf(stderr, "share: back %u handed %u held midi %u out %u cut %u\n", (unsigned)h[0], (unsigned)h[1],
+                    (unsigned)h[2], (unsigned)h[3], (unsigned)h[4]);
+            assert(h[0] == UHA_BACK && h[1] >= 495u);   /* every frame handed to the keys */
+            assert(h[5u + UHA_BACK + 1u] >= 495u);      /* (the model answers at once: the audio asked at the take-back
+                                                         * comes in at the next call) */
+            usb_host_audio_share(0, h);                 /* 0: never handed; the audio goes on */
+            in0 = iso_pkts;
+            run_ms(100);
+            assert(h[0] == 0 && iso_pkts - in0 >= 99u);
+            usb_host_audio_share(UHA_BACK, h);
+        }
+        {                                               /* a Launchpad's mode change: a burst of LED messages to the keys
+                                                         * while the synth streams (cue19 on hw: it took seconds) */
+            uint32_t q = 0, t, o[15], w0 = wire_n;
+            in0 = iso_pkts;
+            for (t = 0; t < 200u && (q < 200u || wire_n - w0 < q); t++) {   /* (refilled as room comes, as the app's
+                                                         * Launchpad page does from the main loop) */
+                while (q < 200u && usb_host_tx_dev(k, 0x00337F90u | (q & 0x3Fu) << 16 | 0x09u))
+                    q++;
+                run_ms(1);
+            }
+            usb_host_dev_outs(k, o);
+            fprintf(stderr, "burst: %u queued, all out in %u ms (%u OUT packets), audio %u packets meanwhile\n", (unsigned)q,
+                    (unsigned)t, (unsigned)o[0], (unsigned)(iso_pkts - in0));
+            assert(q == 200u && wire_n - w0 == q && t <= 40u && iso_pkts - in0 >= t - 1u);   /* the audio every frame */
+        }
+    }
+#endif
     check_faddr = isr_in_waits = 0;
     usb_host_switch(0);
     usb_host_task(fm1_ms);
     puts("USB host, two devices behind a hub: both found, turns on one FADDR, input apart, output routed: OK");
+}
+#endif
+
+#if FELUCCA_USB_HOST_AUDIO
+/* The synth (the Digitone II's full-speed audio interfaces) alone behind the hub: its capture alt set at enumeration,
+ * one isochronous IN a ms on EP4, its 32-bit pairs into the ring as 16 bit, played at the I2S clock (32-frame blocks,
+ * ~44,117.6 Hz: 44 blocks every 32 ms) for 4 s with the ring neither dry nor full once primed; unplugged, it stops */
+static void test_audio_in(void)
+{
+    uint32_t t, b = 0, c[31];
+    int32_t out[64], src[64];
+    int played = 0;
+    uint32_t ramp = 0;
+    connect(HUB);
+    dev[HUB].port_dev[1] = 0;
+    dev[HUB].port_dev[3] = 0;
+    dev[HUB].port_dev[2] = SYN + 1;
+    str_on = 1;
+    check_faddr = isr_in_waits = 1;
+    host_on();
+    assert(enumerate());
+    for (t = 0; t < 40 && !uha.on; t++)
+        run_ms(20);
+    assert(uha.on && dev[SYN].alt == 1 && uha.sub == 4 && uha.ch == 2 && uha.pend.ep == 3 && uha.pend.mps == 392);
+#if UHO_ON
+    assert(uho.on && dev[SYN].out_alt == 1 && uho.sub == 4 && uho.ch == 2 && uho.pend.ep == 3);   /* its playback too */
+#else
+    assert(!uho.on && dev[SYN].out_alt == 0);          /* (its playback off: UHO_ON 0) */
+#endif
+    out[0] = 12345;
+    assert(usb_host_audio_play(out, 32, 4096) && (uha_w - uha_r >= UHA_TGT || out[0] == 12345));   /* priming: the
+                                                         * FM-1's own sound as it was */
+    iso_pkts = iso_out_pkts = iso_out_bad = iso_out_frames = iso_out_steps = iso_out_back = 0;
+    uho.pkts = uho.dry = uho.overruns = uho.busy = 0;
+    uha.pkts = uha.errs = uha.overruns = uha.underruns = uha.stale = uha.plays = 0;   /* (from here: the earlier
+                                                         * tests' and the ring's fill before the first play left out) */
+    for (t = 0; t < 4000; t++) {
+        run_ms(1);
+        for (; b * 32u < (t + 1u) * 44u; b++) {          /* (44 blocks of 32 every 32 ms: 44,000 Hz, the servo's work) */
+            int r;
+            for (uint32_t k = 0; k < 32u; k++, ramp++) {   /* the FM-1's own sound: a slow ramp, R = -L (16 bit << 8) */
+                const int32_t v = (int32_t)(ramp & 0x3FFFu) << 8;
+                src[2u * k] = v, src[2u * k + 1u] = -v;
+            }
+            usb_host_audio_out_put(src, 32);
+            memset(out, 0, sizeof out);                 /* (the FM-1 silent: the block is the cue alone, mixed in) */
+            r = usb_host_audio_play(out, 32, 4096);
+            if (r && played && t > 100) {               /* the ramp, resampled: rising ~1.09 a frame, L = -R */
+                int32_t d = out[2] - out[0];
+                assert(out[1] == -out[0] || out[0] == 0);
+                assert((d > 200 && d < 360) || out[0] > (0x3F00 << 8) || out[2] < (0x100 << 8));
+            }
+            played |= r;
+        }
+    }
+    usb_host_audio_counts(c);
+    fprintf(stderr, "audio in: pkts %u errs %u over %u under %u stale %u plays %u\n", (unsigned)c[1], (unsigned)c[3],
+            (unsigned)c[5], (unsigned)c[6], (unsigned)c[8], (unsigned)c[9]);
+    assert(iso_pkts > 3900 && c[1] > 3900 && !c[3] && !c[5] && !c[8] && c[9] > 5000);
+    assert(c[16] == 0 && c[17] == 0);                   /* nothing written past the packet's 400 B */
+    assert(c[20] > 0 && c[23] > 3900 && c[24] == 0 && c[25] == 0);   /* the ramp's level; every packet at the receive
+                                                         * address (the model's DMA) */
+    {                                                   /* inside the render: never while the main loop holds the bus */
+        const uint32_t n0 = uha.nested, r0 = uha.req;
+        uh.hold = 1;
+        usb_host_audio_nested();
+        assert(uha.nested == n0 && uha.req == r0);
+        uh.hold = 0;
+        usb_host_audio_nested();
+        assert(uha.nested == n0 + 1u);
+    }
+    assert(c[6] == 0 && c[10] == 0 && !c[12] && !c[13]);   /* never ran dry once primed; the frame number always
+                                                         * moved; 48 frames a packet */
+    assert(c[11] >= 990 && c[11] <= 1010);              /* the model's 1000 frames a second, measured */
+#if UHO_ON
+    fprintf(stderr, "audio out: pkts %u bad %u frames %u dry %u over %u busy %u up %u down %u\n", (unsigned)iso_out_pkts,
+            (unsigned)iso_out_bad, (unsigned)iso_out_frames, (unsigned)uho.dry, (unsigned)uho.overruns,
+            (unsigned)uho.busy, (unsigned)iso_out_steps, (unsigned)iso_out_back);
+    assert(iso_out_pkts > 3900 && !iso_out_bad && !uho.overruns && !uho.busy);   /* a packet every frame */
+    assert(iso_out_frames >= 48u * iso_out_pkts && iso_out_frames <= 49u * iso_out_pkts);
+    assert(uho.dry <= 1u);                              /* (once at most: priming) */
+    assert(iso_out_back <= 24u && iso_out_steps > 150000u);   /* the ramp, rising frame after frame (a wrap each 16384
+                                                         * source frames: ~11 in 4 s, two falls each, the interpolated
+                                                         * frame across it and the next) */
+#endif
+    {                                                   /* errors end the session with the synth still there: it is told
+                                                         * (alternate 0) before the bus is reset, then found again */
+        uint32_t q = uha.quiet_ok;
+        for (t = 0; t < UH_MAX_ERRORS + 2u && uh.run; t++) { regs[uha.i + 1u][20] = 4; usb_poll(); }
+        assert(!uh.run && uh.fault);
+        usb_host_task(fm1_ms);
+        assert(!uha.on && !uho.on && dev[SYN].alt == 0 && dev[SYN].out_alt == 0 && uha.quiet_ok == q + 1u);
+        for (t = 0; t < 100 && !uha.on; t++)
+            run_ms(20);
+        assert(uha.on && dev[SYN].alt == 1);
+    }
+    dev[HUB].port_dev[2] = 0;                           /* unplugged: the session ends, the audio with it */
+    dev[HUB].port_en[2] = 0;
+    dev[HUB].port_chg[2] |= 1;
+    dev[SYN].present = 0;
+    for (t = 0; t < UH_MAX_ERRORS + 2u; t++) { regs[uha.i + 1u][20] = 4; usb_poll(); }
+    usb_host_switch(0);
+    usb_host_task(fm1_ms);
+    out[0] = 12345;
+    assert(!uha.on && !usb_host_audio_play(out, 32, 4096) && out[0] == 12345);   /* not streaming: the block untouched */
+    dev[SYN].present = 1;
+    dev[HUB].port_dev[2] = SYN + 1;
+    check_faddr = isr_in_waits = 0;
+    printf("USB host audio in: the synth's capture at 48 kHz, %u packets, played at the I2S clock 4 s, no gap: OK\n",
+           (unsigned)c[1]);
 }
 #endif
 
@@ -1427,6 +1689,9 @@ int main(void)
 #endif
 #if FELUCCA_USB_HOST_DEVS > 1
     test_two_devices();                                 /* (before the lifecycle test, which detaches) */
+#endif
+#if FELUCCA_USB_HOST_AUDIO
+    test_audio_in();
 #endif
     test_mode_lifecycle();
     test_descriptors();

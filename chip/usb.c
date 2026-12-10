@@ -90,6 +90,11 @@
 #if FELUCCA_USB_HOST_DEVS != 1 && FELUCCA_USB_HOST_DEVS != 2
 #error "FELUCCA_USB_HOST_DEVS is 1 or 2"
 #endif
+/* FELUCCA_USB_HOST_AUDIO=1 (with the host): a hosted device's audio in (an isochronous IN, a Digitone II's 48 kHz pair)
+ * played by usb_host_audio_play (chip/usb_host_audio.h). 0, the default: none. */
+#ifndef FELUCCA_USB_HOST_AUDIO
+#define FELUCCA_USB_HOST_AUDIO 0
+#endif
 #if FELUCCA_USB_HOST_DEVS > 1 && !FELUCCA_USB_HOST_NAME
 #error "FELUCCA_USB_HOST_DEVS 2 needs FELUCCA_USB_HOST_NAME: the application tells its devices apart by name"
 #endif

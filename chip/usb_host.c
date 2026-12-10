@@ -42,7 +42,8 @@ enum { UH_MSG_NONE, UH_MSG_ON, UH_MSG_OFF, UH_MSG_MIDI, UH_MSG_NOMIDI, UH_MSG_LO
 #define UH_ROOT_TRIES 5u                                /* resets of a device that does not answer at all (uh_connect) */
 #define UH_DEVS FELUCCA_USB_HOST_DEVS
 #define UH_NAK_LIMIT 2u                                 /* two devices: a bulk IN ends after this many frames of NAK */
-#define UH_TURN_MS 8u                                   /* two devices: a pending IN request is cut after this long */
+#define UH_TURN_MS 1u                                   /* two devices: a pending IN request is cut after this long (8 ms made
+                                                         * a Launchpad beside a Digitone laggy: read every ~16 ms, 2026-12-04) */
 #define UH_TXQ 32u                                      /* two devices: a device's own output ring (a power of two) */
 
 /* Raw input (usb_host_raw): the device's USB-MIDI event packets as they come, every cable, SysEx too, for an application
@@ -55,16 +56,26 @@ typedef struct {                                        /* one device's MIDI end
     uint8_t dev;                                        /* its address */
     volatile uint8_t run;                               /* TIMER5 polls its endpoints */
     uint8_t in_ep, out_mps, tx_count, tx_errors;
+    uint8_t in_type;                                    /* its IN's transfer type (RXTYPE's, with in_ep) */
     volatile uint8_t errors;
-    volatile uint8_t raw;                               /* the application takes its packets (usb_host_raw) */
+    volatile uint8_t raw;                               /* 1: the application takes its packets (usb_host_raw); 2: only
+                                                         * its SysEx (CIN 4..7), the rest to the MIDI input as before */
     uint32_t tx_ms;
     volatile uint32_t pkts, events;
+    volatile uint32_t outs, out_retries;                /* OUT packets ACKed; resent after a NAK limit / an error */
+    volatile uint32_t ev_on, ev_off, cc_on, cc_off;
+    volatile uint32_t rx_empty, rx_zero, rx_data, rx_last_n, rx_last0, rx_last1;
+    volatile uint32_t foreign, park_errs;               /* packets taken with FADDR not its address; errors its parked IN
+                                                         * left (uh_cut, uh_turn) */   /* in packets: RXCOUNT 0; bytes all
+                                                         * CIN 0; with an event; the last one's count and first 8 bytes
+                                                         * (cue21: 205 packets from a played Launchpad, 0 events) */     /* in: notes on / off, CCs > 0 / 0 (a pad's press and release:
+                                                         * unequal counts after the pads are let go = messages lost) */
     uint32_t raw_q[UH_RAW_N];
     volatile uint32_t raw_w, raw_r;
 #if UH_DEVS > 1
     uint8_t tx_own;                                     /* the packet in flight came from txq, not midi_out_q */
     uint32_t turn_ms;
-    volatile uint32_t turns, naks, stuck;
+    volatile uint32_t turns, naks, stuck, late;      /* late: a packet that came in as its turn's IN was cut */
     uint32_t txq[UH_TXQ];
     volatile uint32_t txq_w, txq_r;
 #endif
@@ -100,13 +111,32 @@ static struct {
     uint32_t t_ms, retry_ms;
     uint32_t hub_poll_ms;
 } uh;
+#if FELUCCA_USB_HOST_AUDIO
+#if UH_DEVS > 1
+static void uh_turn(uint32_t i);
+static int uh_cut(uint32_t i);
+static void uh_tx_poll(uh_dev_t *e, uint32_t i);
+#endif
+#include "usb_host_audio.h"                             /* a hosted device's audio in, on EP4 */
+#if UH_DEVS > 1
+#define UHA_OWNS() (uha.on && uh_d[0].run && uh_d[1].run)   /* two devices and the audio: its frame schedule switches the
+                                                         * turns (uha_shared_turns), the poll never does */
+#endif
+#else
+#define UHA_BUSY() 0
+#define UHA_OWNS() 0
+#endif
+#ifndef UHA_OWNS
+#define UHA_OWNS() 0
+#endif
 
-static void usb_host_raw_dev(uint32_t i, uint32_t on)   /* main loop: 1 raw, 0 the MIDI input as before; what waits is dropped */
+static void usb_host_raw_dev(uint32_t i, uint32_t on)   /* main loop: 1 raw, 2 its SysEx raw, 0 the MIDI input as
+                                                         * before; what waits is dropped */
 {
     uh_dev_t *e = &uh_d[i % UH_DEVS];
     if (on) {                                           /* empty the ring first: a packet the poll puts in after is kept */
         e->raw_r = e->raw_w;
-        e->raw = 1u;
+        e->raw = on == 2u ? 2u : 1u;
     } else {                                            /* stop the writer first, then drop what waits */
         e->raw = 0u;
         e->raw_r = e->raw_w;
@@ -165,6 +195,16 @@ static void usb_host_dev_counts(uint32_t i, uint32_t *turns, uint32_t *naks, uin
     *naks = e->naks;
     *stuck = e->stuck;
     *pkts = e->pkts;
+}
+static uint32_t usb_host_dev_late(uint32_t i) { return uh_d[i % UH_DEVS].late; }
+/* device i's OUT: packets ACKed, resent, MIDI events waiting in its own ring (a diagnostic) */
+static void usb_host_dev_outs(uint32_t i, uint32_t c[15])
+{
+    const uh_dev_t *e = &uh_d[i % UH_DEVS];
+    c[0] = e->outs, c[1] = e->out_retries, c[2] = e->txq_w - e->txq_r;
+    c[3] = e->ev_on, c[4] = e->ev_off, c[5] = e->cc_on, c[6] = e->cc_off;
+    c[7] = e->rx_empty, c[8] = e->rx_zero, c[9] = e->rx_data, c[10] = e->rx_last_n, c[11] = e->rx_last0;
+    c[12] = e->rx_last1, c[13] = e->foreign, c[14] = e->park_errs;
 }
 #endif
 
@@ -327,6 +367,20 @@ static int uh_probe(uint8_t depth, uh_midi_t *m)
         return 0;
     if (m->alt && uh_ctl(addr, 0x01, 11, m->alt, m->iface, 0, 0, mps) < 0)   /* SET_INTERFACE */
         return 0;
+#if FELUCCA_USB_HOST_AUDIO
+    /* its audio in, streaming from SET_INTERFACE on, with another device on the bus or not: each USB frame starts with
+     * its audio (uha_service), the other device's MIDI has the rest */
+    if (!uha.on && uh_parse_audio_in(uh_cfg, total, &uha.pend)) {
+        if (uh_ctl(addr, 0x01, 11, uha.pend.alt, uha.pend.iface, 0, 0, mps) < 0)
+            uha.pend.found = 0;
+        uha.pend_addr = addr;
+        uha.pend_mps = mps;
+        /* and its playback, if it has one: the FM-1's own sound to it (usb_host_audio_out.h) */
+        if (UHO_ON && uha.pend.found && uh_parse_audio_out(uh_cfg, total, &uho.pend) &&
+            uh_ctl(addr, 0x01, 11, uho.pend.alt, uho.pend.iface, 0, 0, mps) < 0)
+            uho.pend.found = 0;
+    }
+#endif
 #if FELUCCA_USB_HOST_NAME
     uh_name_read(addr, mps, uh_d[uh.slot].name);
 #endif
@@ -429,6 +483,7 @@ static void uh_start_ep(uint32_t i, const uh_midi_t *m)
     sie_wr(S_FADDR, e->dev);
     sie_wr(S_INDEX, ep);
     e->in_ep = m->in_ep;
+    e->in_type = m->in_type;
     e->out_mps = (uint8_t)m->out_mps;
     e->tx_count = e->tx_errors = 0;
     e->raw_r = e->raw_w;
@@ -465,6 +520,9 @@ static void uh_start_ep(uint32_t i, const uh_midi_t *m)
     uh.fault = 0;
     midi_links++;
     e->run = 1;
+#if FELUCCA_USB_HOST_AUDIO
+    uha_start(i, e->dev);
+#endif
 #if UH_DEVS > 1
     uh.cur = (uint8_t)i;                                /* its turn first; the poll writes FADDR again (uh.fresh) */
     uh.fresh = 1;
@@ -493,6 +551,9 @@ static void uh_session_end(void)
     mo_r = mo_w;
     RING_PUBLISH();
     midi_usb_lost = 1;
+#if FELUCCA_USB_HOST_AUDIO
+    uha_stop();
+#endif
 }
 
 /* the controller's port as a host with nothing attached yet */
@@ -580,6 +641,26 @@ static void uh_release(void)                            /* the next poll starts 
     uh.hold = 0;
 }
 
+#if FELUCCA_USB_HOST_AUDIO
+/* main loop, with the SIE its own (TIMER5 off the bus, or the session over): the audio's device back to its alternate 0
+ * and the audio off. Every end of its stream says so to the device: a Digitone left in its capture alternate with the
+ * INs simply stopping needed a reboot before a host could set it up again (2026-12-04; dn2-wishes asked for the clean
+ * stop to test it). A device that does not answer any more: the request fails, nothing else */
+static void uh_audio_quiet(void)
+{
+    const uint8_t a = uha.pend_addr, f = uha.pend.iface, x = uha.pend_mps, was = uha.on;
+    const uint8_t fo = uho.pend.iface, out = uho.on;
+    uha_stop();                                         /* (its OUT with it) */
+    if (was) {
+        uha.quiet_sent++;
+        if (uh_ctl(a, 0x01, 11, 0, f, 0, 0, x) >= 0)
+            uha.quiet_ok++;
+        if (out)
+            (void)uh_ctl(a, 0x01, 11, 0, fo, 0, 0, x);  /* its playback back to alternate 0 too */
+    }
+}
+#endif
+
 /* Main loop, a device running behind a hub and the other slot free: one hub port every 100 ms, as an idle hub is
  * polled; a new MIDI device there starts in the free slot. */
 static void uh_multi_task(uint32_t now)
@@ -587,7 +668,14 @@ static void uh_multi_task(uint32_t now)
     uint8_t b[4], p;
     uint32_t slot;
     uh_midi_t m;
-    if (!uh.hub_addr || !uh.hub_ports || (uint32_t)(now - uh.hub_poll_ms) < 100u)
+#if FELUCCA_USB_HOST_AUDIO
+    const uint32_t every = uha.on ? 10000u : 100u;     /* (a port's status holds the bus a few ms, no audio then: at 1 s
+                                                         * the Digitone's stream had 2 % missing, cue10 2026-12-04, the
+                                                         * hold the guess; a device plugged in is found within 10 s) */
+#else
+    const uint32_t every = 100u;
+#endif
+    if (!uh.hub_addr || !uh.hub_ports || (uint32_t)(now - uh.hub_poll_ms) < every)
         return;
     for (slot = 0; slot < UH_DEVS && uh_d[slot].run; slot++)
         ;
@@ -605,7 +693,7 @@ static void uh_multi_task(uint32_t now)
             return;
         uh.slot = (uint8_t)slot;
         if (uh_hub_status(p, b) && uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), &m)) {
-            uh_start_ep(slot, &m);                      /* (its turn first: it sets uh.fresh) */
+            uh_start_ep(slot, &m);                      /* (the audio goes on: the frames are shared, uha_service) */                      /* (its turn first: it sets uh.fresh) */
             uh.msg = UH_MSG_MIDI;
         }
     }
@@ -623,6 +711,12 @@ static void usb_host_task(uint32_t now)
         RING_PUBLISH();
         usb.config = 0;
         usb.suspended = 0;
+#if FELUCCA_USB_HOST_AUDIO
+        if (uh.on && uh.run && uh_hold()) {             /* (leaving host mode: the audio stopped cleanly first) */
+            uh.run = 0;
+            uh_audio_quiet();
+        }
+#endif
         uh_session_end();
         uh.fault = 0;
         uh.tried = 0;
@@ -664,6 +758,9 @@ static void usb_host_task(uint32_t now)
     if (!uh.on)
         return;
     if (uh.fault) {                                     /* stall, or the controller stopped answering (TIMER5 cleared run) */
+#if FELUCCA_USB_HOST_AUDIO
+        uh_audio_quiet();                               /* (TIMER5 is off the bus: run is 0) */
+#endif
         uh_session_end();
         uh.fault = 0;
         uh_host_up();
@@ -717,10 +814,24 @@ static void usb_host_task(uint32_t now)
 }
 
 /* ------------------------------------------------------ TIMER5 ISR --- */
-static void uh_fail(void)
+/* why sessions ended (usb_host_fail_counts, a diagnostic): an OUT stalled or unanswered 500 ms, an OUT's errors, an IN
+ * stalled, an IN's errors, the line idle 8 ms */
+enum { UH_WHY_TX_STALL, UH_WHY_TX_ERR, UH_WHY_RX_STALL, UH_WHY_RX_ERR, UH_WHY_LINE, UH_WHYS };
+static volatile uint32_t uh_why[UH_WHYS];
+static volatile uint32_t uh_in_err_csr, uh_in_errs;      /* an IN's last error (its RXCSR1) and the errors in all */
+static void uh_fail_why(uint32_t why)
 {
+    uh_why[why]++;
     uh.run = 0;
     uh.fault = 1;
+}
+static void usb_host_fail_counts(uint32_t c[UH_WHYS + 2u])
+{
+    uint32_t k;
+    c[UH_WHYS] = uh_in_errs;
+    c[UH_WHYS + 1u] = uh_in_err_csr;
+    for (k = 0; k < UH_WHYS; k++)
+        c[k] = uh_why[k];
 }
 
 /* Retain ring slots and the DMA buffer until ACK. A NAK or transient error retries the same data toggle;
@@ -734,15 +845,16 @@ static void uh_tx_poll(uh_dev_t *e, uint32_t i)
     (void)i;
     if (e->tx_count) {
         if ((csr & 0x20u) || fm1_ms - e->tx_ms >= 500u) {
-            uh_fail();
+            uh_fail_why(UH_WHY_TX_STALL);
             return;
         }
         if (csr & 0x84u) {                              /* Error / NAK timeout */
             if ((csr & 4u) && ++e->tx_errors >= UH_MAX_ERRORS) {
-                uh_fail();
+                uh_fail_why(UH_WHY_TX_ERR);
                 return;
             }
             sie_wr(S_TXCSR1, 0x01u);                    /* retry retained FIFO, preserving data toggle */
+            e->out_retries++;
             return;
         }
         if (csr & 0x03u) return;                        /* TxPktRdy / FIFONotEmpty: no ACK yet */
@@ -754,6 +866,7 @@ static void uh_tx_poll(uh_dev_t *e, uint32_t i)
 #endif
             mo_r += e->tx_count;
         e->tx_count = e->tx_errors = 0;
+        e->outs++;
     }
 #if UH_DEVS > 1
     if (i)
@@ -782,10 +895,26 @@ static void uh_tx_poll(uh_dev_t *e, uint32_t i)
     }
 #endif
     if (!n) return;
+#if FELUCCA_USB_HOST_AUDIO && UH_DEVS > 1
+    if (UHA_OWNS() && i != uha.i && uha_back && uha.tick + 2u > uha_back)
+        return;                                         /* too late in its part of the frame to be ACKed before the audio's
+                                                         * take-back (cue19: the audio waited 4,368 times in 12 min, a frame
+                                                         * lost each); built again in its next part */
+#endif
     e->tx_count = (uint8_t)(n / 4u);
     e->tx_ms = fm1_ms;
     fm1_usb_ep_send(i + 1u, buf, n);
     sie_wr(S_TXCSR1, 0x01u);
+}
+
+static void uh_count_in(uh_dev_t *e, uint32_t q)      /* (the press / release counters) */
+{
+    if ((q & 15u) == 9u && (q >> 24))
+        e->ev_on++;
+    else if ((q & 15u) == 8u || (q & 15u) == 9u)
+        e->ev_off++;
+    else if ((q & 15u) == 0xBu)
+        *((q >> 24) ? &e->cc_on : &e->cc_off) += 1u;
 }
 
 /* A packet is in uh_rx[i]: to the application's ring (raw) or the MIDI input ring. 0 = no room: it stays in the endpoint. */
@@ -796,7 +925,25 @@ static int uh_rx_take(uh_dev_t *e, uint32_t i)
     if (n > 64u)
         n = 64u;
     fm1_usb_rx_sync();
-    if (e->raw) {                                       /* the application's: every packet as it came (usb_host_raw) */
+#if UH_DEVS > 1
+    if ((uint8_t)sie_rd(S_FADDR) != e->dev)
+        e->foreign++;
+#endif
+    {                                                   /* (the in packets' measure) */
+        uint32_t ev = 0;
+        for (k = 0; k + 3u < n; k += 4u)
+            ev += (rx[k] & 15u) != 0u;
+        if (!n)
+            e->rx_empty++;
+        else if (!ev)
+            e->rx_zero++;
+        else
+            e->rx_data++;
+        e->rx_last_n = n;
+        e->rx_last0 = (uint32_t)rx[0] | (uint32_t)rx[1] << 8 | (uint32_t)rx[2] << 16 | (uint32_t)rx[3] << 24;
+        e->rx_last1 = (uint32_t)rx[4] | (uint32_t)rx[5] << 8 | (uint32_t)rx[6] << 16 | (uint32_t)rx[7] << 24;
+    }
+    if (e->raw == 1u) {                                 /* the application's: every packet as it came (usb_host_raw) */
         if (UH_RAW_N - (e->raw_w - e->raw_r) < 16u)
             return 0;                                   /* its ring too full: the packet stays, retried next poll */
         for (k = 0; k + 3u < n; k += 4u) {
@@ -804,6 +951,7 @@ static int uh_rx_take(uh_dev_t *e, uint32_t i)
                          (uint32_t)rx[k + 3] << 24;
             if (!(p & 15u))
                 continue;                               /* (CIN 0: padding) */
+            uh_count_in(e, p);
             e->raw_q[e->raw_w % UH_RAW_N] = p;
             RING_PUBLISH();
             e->raw_w++;
@@ -814,9 +962,21 @@ static int uh_rx_take(uh_dev_t *e, uint32_t i)
         if (MQ - (mi_w - mi_r) < EP1_ROOM)
             return 0;                                   /* ring too full: the packet stays, retried next poll */
 #endif
+        if (e->raw && UH_RAW_N - (e->raw_w - e->raw_r) < 16u)
+            return 0;                                   /* (its SysEx ring too full: the same) */
         for (k = 0; k + 3u < n; k += 4u) {
-            uint32_t p = uh_midi_ok((uint32_t)rx[k] | (uint32_t)rx[k + 1] << 8 |
-                                    (uint32_t)rx[k + 2] << 16 | (uint32_t)rx[k + 3] << 24);
+            const uint32_t q = (uint32_t)rx[k] | (uint32_t)rx[k + 1] << 8 | (uint32_t)rx[k + 2] << 16 |
+                               (uint32_t)rx[k + 3] << 24;
+            uint32_t p;
+            if (e->raw && (q & 15u) >= 4u && (q & 15u) <= 7u) {   /* SysEx, to the application (raw 2) */
+                e->raw_q[e->raw_w % UH_RAW_N] = q;
+                RING_PUBLISH();
+                e->raw_w++;
+                e->events++;
+                continue;
+            }
+            p = uh_midi_ok(q);
+            uh_count_in(e, q);
             if (p) {
                 midi_enqueue(p, 1u);
                 e->events++;
@@ -839,20 +999,23 @@ static uint32_t uh_service(uint32_t i)
     if (!uh.run || !e->in_ep) return e->tx_count != 0;
     csr = sie_rd(S_RXCSR1);
     if (csr & 0x40u) {                                  /* RxStall: the endpoint is gone */
-        uh_fail();
+        uh_fail_why(UH_WHY_RX_STALL);
         return 0;
     }
 #if UH_DEVS > 1
     if ((csr & 0x0Cu) == 0x08u) {                       /* NAK timeout (the bulk NAK limit): nothing this turn */
         e->naks++;
-        sie_wr(S_RXCSR1, e->tx_count ? 0x20u : 0u);    /* clears it (and ReqPkt; the data toggle stays); while its OUT
-                                                         * waits for an ACK the turn goes on, so the IN is asked again */
+        sie_wr(S_RXCSR1, e->tx_count || UHA_OWNS() ? 0x20u : 0u);   /* clears it (and ReqPkt; the data toggle stays);
+                                                         * while its OUT waits for an ACK (or the audio's schedule sets the
+                                                         * turn's end) the turn goes on, so the IN is asked again */
         return e->tx_count != 0;
     }
 #endif
     if (csr & 0x0Cu) {                                  /* Error / DataError: no usable answer */
+        uh_in_err_csr = csr | i << 8;
+        uh_in_errs++;
         if (++e->errors >= UH_MAX_ERRORS) {
-            uh_fail();
+            uh_fail_why(UH_WHY_RX_ERR);
             return 0;
         }
         sie_wr(S_RXCSR1, 0x20u);                        /* the flags clear (written 0) and the request goes again; the
@@ -860,13 +1023,14 @@ static uint32_t uh_service(uint32_t i)
         return 1;
     }
     if (csr & 0x01u) {                                  /* a packet is in uh_rx[i] */
-        if (uh_rx_take(e, i) && (UH_DEVS == 1 || e->tx_count))
+        if (uh_rx_take(e, i) && (UH_DEVS == 1 || e->tx_count || UHA_OWNS()))
             sie_wr(S_RXCSR1, 0x20u);                    /* and ask for the next (two devices: at its next turn, unless
-                                                         * its OUT keeps the turn going) */
+                                                         * its OUT keeps the turn going, or the audio's schedule sets the
+                                                         * turn's end) */
         return e->tx_count != 0;
     }
     if (!(csr & 0x20u)) {                               /* nothing pending */
-        if (UH_DEVS == 1 || e->tx_count)
+        if (UH_DEVS == 1 || e->tx_count || UHA_OWNS())
             sie_wr(S_RXCSR1, 0x20u);                    /* ask */
         return e->tx_count != 0;
     }
@@ -874,6 +1038,35 @@ static uint32_t uh_service(uint32_t i)
 }
 
 #if UH_DEVS > 1
+/* Device i's turn ends: its IN request cut (counted); an answer that came in as it was cut is taken now (it would wait
+ * for the device's next turn; counted: how often answers land at the cut). 0 = that answer found no room: it stays in the
+ * endpoint (its next turn takes it) */
+static int uh_cut(uint32_t i)
+{
+    uint32_t csr;
+    sie_wr(S_INDEX, i + 1u);
+    if (!uh_d[i].in_ep)
+        return 1;
+    csr = sie_rd(S_RXCSR1);
+    if (csr & 0x01u)                                    /* an answer already in: taken first (the cut's write of 0 would
+                                                         * clear RxPktRdy with it: the packet lost, a pad's release a hung
+                                                         * note; the model showed it, 2026-12-04) */
+        return uh_rx_take(&uh_d[i], i);
+    if (csr & 0x20u)
+        uh_d[i].stuck++;
+    sie_wr(S_RXCSR1, 0);
+    /* parked: its IN's target an endpoint no device has (15). A Launchpad X and a Digitone II both have their MIDI IN at
+     * 0x81, and an IN request the cut did not stop went on with the next device's FADDR: the Launchpad's slot read the
+     * Digitone's SysEx (cue22, 2026-12-04: no press of the Launchpad counted, stuck notes), each read flipping the wrong
+     * endpoint's data toggle. uh_turn sets the endpoint back */
+    sie_wr(S_RXTYPE, (uint32_t)(uh_d[i].in_type << 4 | 15u));
+    if (sie_rd(S_RXCSR1) & 0x01u) {                     /* (one that landed between the read and the write) */
+        uh_d[i].late++;
+        return uh_rx_take(&uh_d[i], i);
+    }
+    return 1;
+}
+
 static void uh_turn(uint32_t i)                         /* device i's turn: its address, its OUT, one IN request */
 {
     uh_dev_t *e = &uh_d[i];
@@ -883,8 +1076,16 @@ static void uh_turn(uint32_t i)                         /* device i's turn: its 
     e->turns++;
     e->turn_ms = fm1_ms;
     if (e->out_mps) uh_tx_poll(e, i);
-    if (uh.run && e->in_ep && !(sie_rd(S_RXCSR1) & 0x21u))   /* (a packet still waiting for room is not asked again) */
-        sie_wr(S_RXCSR1, 0x20u);
+    if (uh.run && e->in_ep) {
+        const uint32_t csr = sie_rd(S_RXCSR1);
+        if ((csr & 0x4Cu) && !(csr & 0x01u)) {          /* what its parked IN left (a stall or error from endpoint 15) */
+            e->park_errs++;
+            sie_wr(S_RXCSR1, 0);
+        }
+        sie_wr(S_RXTYPE, (uint32_t)(e->in_type << 4 | e->in_ep));   /* (back from parked, uh_cut) */
+        if (!(sie_rd(S_RXCSR1) & 0x21u))                /* (a packet still waiting for room is not asked again) */
+            sie_wr(S_RXCSR1, 0x20u);
+    }
 }
 #endif
 
@@ -895,11 +1096,14 @@ static void uh_poll(void)
 #endif
     if (!fm1_usb_line()) {
         /* EOP also drives SE0 briefly. Require 8 ms of idle samples, not one sample during a packet. */
-        if (++uh.line_idle >= 16u) uh_fail();
+        if (++uh.line_idle >= 16u) uh_fail_why(UH_WHY_LINE);
         return;
     }
     uh.line_idle = 0;
 #if UH_DEVS == 1
+#if FELUCCA_USB_HOST_AUDIO
+    uha_service();
+#endif
     sie_wr(S_INDEX, 1);
     (void)uh_service(0);
 #else
@@ -910,20 +1114,31 @@ static void uh_poll(void)
         uh_turn(uh.cur);
         return;
     }
+#if FELUCCA_USB_HOST_AUDIO
+    uha_service();                                      /* (after the turn: FADDR is a device's again, not the hub's) */
+#endif
     i = uh.cur;
     sie_wr(S_INDEX, i + 1u);
     if (uh_d[i].run && uh_service(i)) {
-        if (fm1_ms - uh_d[i].turn_ms < UH_TURN_MS || !uh_d[i].in_ep || !(sie_rd(S_RXCSR1) & 0x20u) || uh_d[i].tx_count)
-            return;                                     /* its turn goes on */
-        uh_d[i].stuck++;                                /* an IN request the NAK limit did not end: cut it */
-        sie_wr(S_RXCSR1, 0);
+        if (UHA_OWNS() || fm1_ms - uh_d[i].turn_ms < UH_TURN_MS || !uh_d[i].in_ep || !(sie_rd(S_RXCSR1) & 0x20u) || uh_d[i].tx_count ||
+            (!uh_d[i ^ 1u].run && !uh.hold))
+            return;                                     /* its turn goes on (alone on the bus: its IN is never cut, only
+                                                         * for the main loop's hold. Cut every 8 ms, a lone Digitone and a
+                                                         * lone Launchpad stopped answering INs, 2026-12-04: a suspect,
+                                                         * not proven) */
+        if (!uh_cut(i))                                 /* an IN request the NAK limit did not end: cut it */
+            return;                                     /* (an answer with no room: it stays, its turn again next) */
     }
     if (!uh.run)
         return;
     if (uh.hold) {
-        uh.held = 1;                                    /* nothing outstanding: the SIE is the main loop's */
+        if (!UHA_BUSY())
+            uh.held = 1;                                /* nothing outstanding: the SIE is the main loop's */
         return;
     }
+    if (UHA_BUSY() || UHA_OWNS())
+        return;                                         /* (the frame's audio still on the bus, or its schedule switches
+                                                         * the turns: FADDR stays) */
     j = uh_d[i ^ 1u].run ? i ^ 1u : i;
     if (uh_d[j].run)
         uh_turn(j);
