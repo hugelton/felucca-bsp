@@ -282,6 +282,7 @@ static volatile struct {
     uint16_t batt;               /* the battery's divider, 0..1023 (0: not read yet) */
     uint8_t batt_n;              /* the pot's slots since the battery's */
     uint8_t batting;             /* the pending conversion is the battery's */
+    uint8_t lit;                 /* the LED lines lit while the pending conversion ran (their pull on it: the app's) */
     uint16_t timeouts;           /* conversions not done after a tick (the clock too slow) */
 } fm1_an;
 
@@ -589,7 +590,10 @@ static void fm1__an_start(uint32_t n, uint32_t lit)
         ch = fm1_an.phase ? FM1_ADC_ROW_PA8 : FM1_ADC_ROW_PA7;
         rowbit = fm1_an.phase ? 4u : 3u;
     }
-    fm1__led_lines(rowbit && !FM1_INPUT_LED_OK(n, rowbit) ? 0u : lit);   /* a held key: no LED current in its column */
+    lit = rowbit && !FM1_INPUT_LED_OK(n, rowbit) ? 0u : lit;   /* a held key: no LED current in its column (unless the
+                                                     * app corrects its reading for them: fm1_an.lit) */
+    fm1__led_lines(lit);
+    fm1_an.lit = (uint8_t)lit;
     fm1_an.col = (uint8_t)n;
     fm1_an.rowbit = (uint8_t)rowbit;
     if (rowbit && fm1_an.drive && FM1_INPUT_DRIVE(n, rowbit)) {
