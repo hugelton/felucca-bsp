@@ -355,6 +355,15 @@ static int fm1_cpu1_fault_c(const uint32_t *f)
     /* CPU1 took it too and cleared DBG_MSG first. Once per CPU1 fault, so a genuine CPU0 exception with DBG_MSG
      * clear that lands in that window is resumed once; it faults again and is reported then */
     if (!cpu && !(dbg & FM1_DBG_C1)) {
+        if (fm1_cpu1_fault.echoes >= fm1_cpu1_fault.count && fm1_cpu1_on) {
+            /* (CPU1 may be in its own handler still, its fault not yet counted: waited for, up to 200 us. Counted
+             * CPU0's at once, a CPU1 fault was reported as CPU0's, with CPU0's registers: crashes "anywhere", no
+             * cause, 2026-12-09) */
+            const uint32_t t0 = fm1_ticks();
+            while (fm1_cpu1_fault.echoes >= fm1_cpu1_fault.count &&
+                   (uint32_t)(fm1_ticks() - t0) < 200u * FM1_TICKS_PER_US)
+                ;
+        }
         if (fm1_cpu1_fault.echoes >= fm1_cpu1_fault.count)
             goto own;
         fm1_cpu1_fault.echoes++;
