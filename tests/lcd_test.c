@@ -48,12 +48,43 @@ static void expect(uint32_t at, const uint8_t *bytes, uint32_t n)
 }
 int main(void)
 {
-    static const uint8_t init_bytes[] = { 0x01, 0x11, 0x3A, 0x55, 0x36, 0, 0x21, 0x13, 0x29 };
+    /* M-VAVE's sequence as its V15 firmware sends it (and fm1_open's display_setup), written out here apart from
+     * fm1_lcd_init.h's table: reset, display off, sleep out, porch, gate, VCOM, the supplies, 60 Hz, both gammas,
+     * MADCTL, RGB565, one data line, brightness, IPS inversion, normal mode; then display on. */
+    static const uint8_t wire[] = {
+        0x01, 0x28, 0x11,
+        0xB2, 0x0C, 0x0C, 0x0C, 0x00, 0x33, 0xB7, 0x56, 0xBB, 0x18, 0xC0, 0x2C, 0xC2, 0x01, 0xC3, 0x1F, 0xC4, 0x20,
+        0xC6, 0x0F, 0xD0, 0xA6, 0xA1,
+        0xE0, 0xD0, 0x0D, 0x14, 0x0B, 0x0B, 0x07, 0x3A, 0x44, 0x50, 0x08, 0x13, 0x13, 0x2D, 0x32,
+        0xE1, 0xD0, 0x0D, 0x14, 0x0B, 0x0B, 0x07, 0x3A, 0x44, 0x50, 0x08, 0x13, 0x13, 0x2D, 0x32,
+        0x36, 0x00, 0x3A, 0x55, 0xE7, 0x00, 0x51, 0xFF, 0x21, 0x13, 0x29,
+    };
     static const uint16_t pixels[] = { 0xF800, 0x07E0, 0x001F, 0xFFFF };
-    uint32_t i;
+    uint8_t sent[sizeof wire];
+    uint32_t i, k = 0, init_count;
     assert(fm1_lcd_init() == 0);
-    assert(init_calls == 1 && baud == 4 && delay_ms == 320 && count == sizeof init_bytes);
-    for (i = 0; i < count; i++) expect(i, init_bytes + i, 1);
+    assert(init_calls == 1 && baud == 4 && delay_ms == 50 + 150 + 100 + 120);
+    for (i = 0; i < count; i++) {                   /* the bytes sent, in order */
+        assert(k + events[i].n <= sizeof sent);
+        memcpy(sent + k, events[i].data, events[i].n);
+        k += events[i].n;
+    }
+    assert(k == sizeof wire && !memcmp(sent, wire, sizeof wire));
+    for (i = 0, k = 0; i < sizeof FM1_LCD_INIT; i += 2u + FM1_LCD_INIT[i + 1u]) {   /* each command its own transfer */
+        const uint8_t *c = &FM1_LCD_INIT[i];
+        assert(i + 2u + c[1] <= sizeof FM1_LCD_INIT && c[1] <= 14u);    /* (the stream ends on a record's end) */
+        if (c[0] == FM1_LCD_INIT_WAIT) {
+            assert(c[1] == 1u);
+            continue;
+        }
+        expect(k++, &c[0], 1);
+        if (c[1])
+            expect(k++, c + 2, c[1]);
+    }
+    assert(i == sizeof FM1_LCD_INIT);
+    expect(k++, (uint8_t[]){ 0x29 }, 1);
+    assert(count == k);
+    init_count = count;
     assert(!selected && selects == deselects);
     reset();
     assert(fm1_lcd_blit(238, 238, 2, 2, pixels, 4) == 0);
@@ -92,11 +123,11 @@ int main(void)
         assert(fm1_lcd_blit(0, 0, 2, 2, pixels, 4) == -1);
         assert(count == i && !selected && selects == deselects && spi_offs == 1); /* SPI off after the timeout */
     }
-    for (i = 1; i <= 9; i++) {
+    for (i = 1; i <= init_count; i++) {
         reset(); fail_wait = i;
         assert(fm1_lcd_init() == -1);
         assert(count == i && !selected && spi_offs == 1);
     }
-    puts("LCD: init, bounds, RGB565 wire bytes, full frame and timeout checks passed");
+    puts("LCD: init (M-VAVE's panel setup), bounds, RGB565 wire bytes, full frame and timeout checks passed");
     return 0;
 }
