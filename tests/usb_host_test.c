@@ -94,6 +94,11 @@ static uint8_t regs[8][32], common[16], index_reg, rsp[512];
 static uint32_t rsp_len, rsp_pos, ep_cnt[5];
 static void *ep_radr[5];
 static void *ep_tadr[5];
+/* the device's cache RAM, modelled: aligned, but out of the USB DMA's reach (uh_dma_ok); EP1 must never be given it */
+static uint8_t cram[1024] __attribute__((aligned(4)));
+static uint32_t cram_dma;
+#define IN_CRAM(p) ((uintptr_t)(p) >= (uintptr_t)cram && (uintptr_t)(p) < (uintptr_t)cram + sizeof cram)
+#define UH_DMA_RAM(a) (!IN_CRAM(a))
 static uint32_t USB_CON0, line_state;
 static uint8_t bus_dead;                /* nothing answers (cable pulled) */
 static uint8_t ep0_timeout;             /* SETUP stays busy until the driver's deadline */
@@ -512,9 +517,9 @@ static uint32_t mock_dt(void)
     return r < 16 ? common[r] : regs[index_reg][r];
 }
 static void mock_enable(uint32_t eps) { (void)eps; }
-static void mock_txbuf(uint32_t ep, void *p) { ep_tadr[ep] = p; }
-static void mock_rxbuf(uint32_t ep, void *p) { ep_radr[ep] = p; }
-static void mock_send(uint32_t ep, void *p, uint32_t n) { ep_tadr[ep] = p; ep_cnt[ep] = n; }
+static void mock_txbuf(uint32_t ep, void *p) { cram_dma += IN_CRAM(p); ep_tadr[ep] = p; }
+static void mock_rxbuf(uint32_t ep, void *p) { cram_dma += IN_CRAM(p); ep_radr[ep] = p; }
+static void mock_send(uint32_t ep, void *p, uint32_t n) { cram_dma += IN_CRAM(p); ep_tadr[ep] = p; ep_cnt[ep] = n; }
 static void mock_ep0_send(void *p, uint32_t n) { mock_send(0, p, n); }
 static void mock_ep0_buf(void *p) { ep_radr[0] = p; }
 static void mock_nop(void) {}
@@ -1547,6 +1552,13 @@ static void test_msc(int via_hub)
     memset(r, 0, sizeof r);
     assert(t_rw(0x28, 5, 3, r + 1) == 0 && !memcmp(r + 1, w, sizeof w));
     assert(t_rw(0x28, BOT_BLOCKS - 1u, 2, r) == 1); /* past the end: a failed CSW */
+    /* a buffer in cache RAM (aligned, out of the DMA's reach): written from and read into through the bounce buffers,
+     * the controller never given it (on the FM-1 a bus error: the crash of 2026-12-11) */
+    memcpy(cram, w, sizeof cram);
+    assert(t_rw(0x2A, 9, 2, cram) == 0 && !memcmp(bot_img + 9 * 512, w, sizeof cram));
+    memset(cram, 0, sizeof cram);
+    assert(t_rw(0x28, 9, 2, cram) == 0 && !memcmp(cram, w, sizeof cram));
+    assert(cram_dma == 0);
     /* a slow stick: the request stays pending and the caller is not held */
     bot_delay_set = 5;
     cb[0] = 0x28, cb[8] = 1;
@@ -1555,6 +1567,7 @@ static void test_msc(int via_hub)
         memcpy(cbw + 15, cb, 10);
         assert(usb_msc_out(cbw, 31) == 0);
         usb_msc_rx_req(r, 64);
+        assert(ep_radr[1] == r);                       /* (main RAM, aligned: straight in by DMA) */
         for (i = 0; (n = usb_msc_rx_poll(64, &done)) == 0; i++)
             assert(!done && i < 10);
         assert(i >= 3 && n == 64 && done && !memcmp(r, bot_img, 64));   /* (NAKed a while, then the packet) */

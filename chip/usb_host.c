@@ -59,7 +59,7 @@ static struct {
     volatile uint8_t msc;                               /* run is a mass-storage session: its endpoints are the main loop's */
     uint8_t msc_in, msc_out, msc_if, mps0;              /* its bulk endpoints, interface, EP0 packet size */
     uint8_t *rx_to;                                     /* usb_msc_rx_req's buffer: the packet lands here */
-    uint8_t rx_bounce;                                  /* ... through uh_rx (rx_to not word-aligned) */
+    uint8_t rx_bounce;                                  /* ... through uh_rx (rx_to not uh_dma_ok, or short) */
     uint8_t rx_errors;
     uint32_t rx_ms;                                     /* when the request was made */
     uint32_t msc_gen;                                   /* sessions started (usb_msc_session) */
@@ -745,12 +745,23 @@ static void uh_poll(void)
  * loop only, between usb_host_task calls, while usb_msc_ready(). Outgoing packets are waited for until ACKed; an
  * incoming one is asked for (usb_msc_rx_req) and looked at (usb_msc_rx_poll) without waiting, so a caller can do other
  * work while the device fetches its data, or wait (usb_msc_rx). A packet lands straight in the caller's buffer (by
- * DMA) when that is word-aligned with 64 bytes of room, else in uh_rx and is copied. A stall is the protocol's
- * (USB_MSC_STALL: the caller clears it, usb_msc_clear, and reads the CSW); 16 errors in a row or 500 ms without an
+ * DMA) when that is word-aligned in main SRAM with 64 bytes of room (uh_dma_ok), else in uh_rx and is copied (an
+ * outgoing one through ep1tx). A stall is the protocol's (USB_MSC_STALL: the caller clears it, usb_msc_clear, and reads the CSW); 16 errors in a row or 500 ms without an
  * ACK end the session (USB_MSC_GONE: usb_host_task looks for the device again), as the cable pulled does. */
 enum { USB_MSC_ERR = -1, USB_MSC_STALL = -2, USB_MSC_GONE = -3 };
 
 static uint32_t usb_msc_ready(void) { return uh.msc && !uh.fault; }
+/* the controller's DMA reaches main SRAM only: a buffer elsewhere (the data cache's ways as RAM, 0x01F28000; a
+ * constant in the flash) is a bus error (DBG_MSG bit 5, raised on whichever core takes it), so it goes through
+ * uh_rx / ep1tx and is copied */
+#ifndef UH_DMA_RAM
+#define UH_DMA_RAM(a) ((a) >= 0x01C00000u && (a) < 0x01C80000u)   /* (the host tests model their own) */
+#endif
+static int uh_dma_ok(const void *p)
+{
+    const uintptr_t a = (uintptr_t)p;
+    return !(a & 3u) && UH_DMA_RAM(a);
+}
 static const uint8_t *usb_msc_rx_buf(void) { return uh_rx; }   /* a packet asked for into 0 (usb_msc_rx_req) */
 /* this session's number (0: none): another number is another session, perhaps another drive */
 static uint32_t usb_msc_session(void) { return usb_msc_ready() ? uh.msc_gen : 0u; }
@@ -773,7 +784,7 @@ static int usb_msc_out(const void *p, uint32_t n)       /* n bytes from p, 64 a 
     sie_wr(S_INDEX, 1);
     while (n) {
         k = n > 64u ? 64u : n;
-        if ((uintptr_t)b & 3u) {
+        if (!uh_dma_ok(b)) {
             for (i = 0; i < k; i++)
                 ep1tx[i] = b[i];
             fm1_usb_ep_send(1, ep1tx, k);
@@ -814,7 +825,7 @@ static void usb_msc_rx_req(void *p, uint32_t room)
         room = 64u;
     }
     uh.rx_to = (uint8_t *)p;
-    uh.rx_bounce = ((uintptr_t)p & 3u) || room < 64u;
+    uh.rx_bounce = !uh_dma_ok(p) || room < 64u;
     uh.rx_errors = 0;
     uh.rx_ms = fm1_ms;
     sie_wr(S_FADDR, uh.dev);
