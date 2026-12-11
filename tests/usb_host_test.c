@@ -1501,6 +1501,24 @@ static void stick_up(int via_hub)
     uh.msg = 0;
 }
 
+#if !FELUCCA_USB_HOST_MIDI || !FELUCCA_USB_HOST_HUB
+/* a drive-only host (no MIDI devices, no hubs): a keyboard and a hub are left alone, unconfigured; the stick still
+ * starts afterwards */
+static void test_drive_only(void)
+{
+    connect(KBD);
+    host_on();
+    assert(!enumerate() && !uh.run && !uh.msc && dev[KBD].cfg == 0);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    connect(HUB);
+    host_on();
+    assert(!enumerate() && !uh.run && dev[HUB].cfg == 0);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    stick_up(0);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+}
+#endif
+
 static void test_msc_parse(void)
 {
     static const uint8_t two[] = {9, 2, 48, 0, 1, 1, 0, 0x80, 50,
@@ -1619,6 +1637,7 @@ int main(void)
     devices_init();
     test_parse();
     test_device_mode_untouched();
+#if FELUCCA_USB_HOST_MIDI && FELUCCA_USB_HOST_HUB      /* (MIDI devices, many behind a hub) */
     test_keyboard(0);
     test_keyboard(1);
 #if FELUCCA_USB_HOST_RAW
@@ -1636,12 +1655,20 @@ int main(void)
 #if FELUCCA_USB_HOST_NAME
     test_name();                                        /* (before the lifecycle test, which detaches) */
 #endif
+#endif
 #if FELUCCA_USB_HOST_MSC
     test_msc_parse();
+#if !FELUCCA_USB_HOST_MIDI || !FELUCCA_USB_HOST_HUB
+    test_drive_only();
+#endif
     test_msc(0);
+#if FELUCCA_USB_HOST_HUB
     test_msc(1);
 #endif
+#endif
+#if FELUCCA_USB_HOST_MIDI
     test_mode_lifecycle();
+#endif
     test_descriptors();
     puts("USB host: all OK");
     return 0;

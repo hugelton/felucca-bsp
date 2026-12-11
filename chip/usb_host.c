@@ -31,6 +31,13 @@
  * and the transport after MDJ's (see NOTICE); the packet calls that do not wait (usb_msc_rx_req / _rx_poll) are new. */
 #if FELUCCA_USB_HOST
 #include "usb_host_desc.h"
+#ifndef FELUCCA_USB_HOST_HUB
+#define FELUCCA_USB_HOST_HUB 1                          /* 0: no devices behind a hub (its probe and port polling left out) */
+#endif
+#ifndef FELUCCA_USB_HOST_MIDI
+#define FELUCCA_USB_HOST_MIDI 1                         /* 0: no USB-MIDI devices (a firmware that wants only a drive,
+                                                         * FELUCCA_USB_HOST_MSC): their probe, endpoints and poll left out */
+#endif
 
 enum { S_DEVCTL = 15, S_TXTYPE = 24, S_TXINTERVAL = 25, S_RXTYPE = 26, S_RXINTERVAL = 27 };
 enum { UH_MSG_NONE, UH_MSG_ON, UH_MSG_OFF, UH_MSG_MIDI, UH_MSG_NOMIDI, UH_MSG_LOW, UH_MSG_LOST, UH_MSG_MSC };
@@ -267,8 +274,8 @@ static int uh_probe(uint8_t depth, uh_midi_t *m)
         total = (uint32_t)r;
     }
     if (cls == 9u)                                      /* a hub */
-        return depth == 0u ? uh_hub_probe(addr, mps, uh_cfg[5], m) : 0;
-    if (!uh_parse_midi(uh_cfg, total, m)) {
+        return FELUCCA_USB_HOST_HUB && depth == 0u ? uh_hub_probe(addr, mps, uh_cfg[5], m) : 0;
+    if (!FELUCCA_USB_HOST_MIDI || !uh_parse_midi(uh_cfg, total, m)) {
 #if FELUCCA_USB_HOST_MSC
         uh_msc_t ms;
         if (!uh_parse_msc(uh_cfg, total, &ms) || uh_ctl(addr, 0x00, 9, ms.cfg, 0, 0, 0, mps) < 0)
@@ -440,7 +447,7 @@ static int uh_device_up(int cls, const uh_midi_t *m)
         return 1;
     }
 #endif
-    if (cls == UH_DEV_MIDI) {
+    if (FELUCCA_USB_HOST_MIDI && cls == UH_DEV_MIDI) {
         uh_start_ep(m);
         uh.msg = UH_MSG_MIDI;
         return 1;
@@ -594,7 +601,7 @@ static void usb_host_task(uint32_t now)
     }
     uh.line_idle = 0;
     if (uh.tried) {
-        if (uh.hub_addr && uh.hub_ports && (uint32_t)(now - uh.hub_poll_ms) >= 100u) {
+        if (FELUCCA_USB_HOST_HUB && uh.hub_addr && uh.hub_ports && (uint32_t)(now - uh.hub_poll_ms) >= 100u) {
             uint8_t b[4], p = uh.hub_poll_port;
             uh_midi_t m;
             uh.hub_poll_ms = now;
@@ -674,6 +681,8 @@ static void uh_poll(void)
         return;                                         /* a mass-storage session's endpoints are the main loop's: the
                                                          * cable above is all this poll watches for it */
 #endif
+    if (!FELUCCA_USB_HOST_MIDI)
+        return;                                         /* (no MIDI device's endpoints to poll) */
     sie_wr(S_INDEX, 1);
     if (uh.out_mps) uh_tx_poll();
     if (!uh.run || !uh.in_ep) return;
