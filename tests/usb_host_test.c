@@ -1525,7 +1525,7 @@ static void test_msc(int via_hub)
 {
     static uint8_t w[3 * 512] __attribute__((aligned(4))), r[3 * 512 + 4] __attribute__((aligned(4)));
     uint8_t cap[8], inq[36], cb[10] = {0};
-    uint32_t i, done;
+    uint32_t i, done, gen;
     int n;
     stick_up(via_hub);
     assert(dev[STICK].cfg == 1 && !uh.in_ep && !uh.out_mps);   /* no MIDI endpoint in this session */
@@ -1567,6 +1567,8 @@ static void test_msc(int via_hub)
     assert(usb_msc_reset() == 0 && bot_resets == 1 && bot_clears == i + 3u);
     assert(t_rw(0x28, 5, 1, r) == 0 && !memcmp(r, w, 512));   /* the pipe still good */
     /* the cable pulled mid-read: the poll ends the session, the reader hears it, the device found again later */
+    gen = usb_msc_session();
+    assert(gen);
     assert(usb_msc_out((uint8_t[31]){'U', 'S', 'B', 'C', 1, 0, 0, 0, 0, 2, 0, 0, 0x80, 0, 10, 0x28, 0, 0, 0, 0, 0, 0, 0, 1}, 31) == 0);
     bot_delay_set = bot_delay = 1000;
     usb_msc_rx_req(r, 64);
@@ -1581,7 +1583,7 @@ static void test_msc(int via_hub)
     line_state = 2;
     bot_delay_set = bot_delay = 0;
     bot_phase = 0;
-    assert(enumerate() && uh.msg == UH_MSG_MSC && usb_msc_ready());
+    assert(enumerate() && uh.msg == UH_MSG_MSC && usb_msc_ready() && usb_msc_session() == gen + 1u);
     uh.msg = 0;
     /* a stick that stops answering: 500 ms, then the session is ended for a fresh look */
     bot_delay_set = 100000;

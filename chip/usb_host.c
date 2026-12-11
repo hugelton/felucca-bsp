@@ -62,6 +62,7 @@ static struct {
     uint8_t rx_bounce;                                  /* ... through uh_rx (rx_to not word-aligned) */
     uint8_t rx_errors;
     uint32_t rx_ms;                                     /* when the request was made */
+    uint32_t msc_gen;                                   /* sessions started (usb_msc_session) */
 #endif
 } uh;
 
@@ -413,6 +414,8 @@ static void uh_msc_start(void)
     uh.errors = 0;
     uh.fault = 0;
     uh.rx_to = 0;
+    if (!++uh.msc_gen)
+        uh.msc_gen = 1;
     uh.msc = 1;
     RING_PUBLISH();
     uh.run = 1;
@@ -738,6 +741,8 @@ static void uh_poll(void)
 enum { USB_MSC_ERR = -1, USB_MSC_STALL = -2, USB_MSC_GONE = -3 };
 
 static uint32_t usb_msc_ready(void) { return uh.msc && !uh.fault; }
+/* this session's number (0: none): another number is another session, perhaps another drive */
+static uint32_t usb_msc_session(void) { return usb_msc_ready() ? uh.msc_gen : 0u; }
 
 static int uh_msc_gone(void)
 {

@@ -64,6 +64,7 @@ usable device wins. The session belongs to the main loop: the 2 kHz poll only wa
 
 The class's commands are the caller's (SCSI in CBWs). The transport, main loop only, while `usb_msc_ready()`:
 
+- `usb_msc_session()`: the session's number, another after the drive is found again (0: none).
 - `usb_msc_out(p, n)`: n bytes out (a CBW, a write's data), each 64-byte packet waited for until ACKed.
 - `usb_msc_rx_req(p, room)` then `usb_msc_rx_poll(room, &done)`: one packet in, asked for and looked at without
   waiting (the controller keeps asking while the device NAKs). It lands in `p` by DMA when `p` is word-aligned
