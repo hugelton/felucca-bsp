@@ -6,9 +6,14 @@
  * tests include it alone).
  *   uh_parse_midi   a configuration descriptor -> the first MIDI 1.0 streaming alternate setting with usable
  *                   IN and/or OUT endpoints (an output-only synth is usable too)
- *   uh_midi_ok      one USB-MIDI event packet -> 1 when it is a channel message or a clock / transport byte */
+ *   uh_midi_ok      one USB-MIDI event packet -> 1 when it is a channel message or a clock / transport byte
+ *   uh_parse_msc    a configuration descriptor -> a bulk-only mass-storage interface and its two bulk endpoints
+ *                   (FELUCCA_USB_HOST_MSC; after MDJ's, see NOTICE) */
 #pragma once
 #include <stdint.h>
+#ifndef FELUCCA_USB_HOST_MSC
+#define FELUCCA_USB_HOST_MSC 0                          /* the mass-storage class (usb_host.c) */
+#endif
 
 typedef struct {
     uint8_t found;               /* a usable endpoint of a MIDI streaming interface was found */
@@ -88,3 +93,50 @@ static uint32_t uh_midi_ok(uint32_t pkt)
         return pkt;
     return 0u;
 }
+
+#if FELUCCA_USB_HOST_MSC
+typedef struct {
+    uint8_t found;               /* a bulk-only mass-storage interface with both bulk endpoints */
+    uint8_t cfg;                 /* bConfigurationValue */
+    uint8_t iface;               /* its interface number (alternate setting 0: BOT has no other) */
+    uint8_t in_ep, out_ep;       /* bulk endpoint numbers (without the direction bit) */
+} uh_msc_t;
+
+/* A USB stick's or card reader's interface: class 8 (mass storage), subclass 6 (SCSI transparent command set),
+ * protocol 0x50 (bulk-only transport), alternate setting 0, a bulk IN and a bulk OUT endpoint of 64 bytes (full
+ * speed's bulk packet). Anything else is not found: UAS (protocol 0x62), other command sets, interrupt pairs.
+ * d / len: the descriptor as read, possibly cut short (a descriptor that does not fit is ignored). */
+static int uh_parse_msc(const uint8_t *d, uint32_t len, uh_msc_t *m)
+{
+    uint32_t i = 0;
+    uint8_t cfg = 0, msc = 0;
+    *m = (uh_msc_t){0};
+    while (i + 2u <= len) {
+        uint32_t l = d[i];
+        if (l < 2u || i + l > len)
+            break;
+        if (d[i + 1] == 2u && l >= 9u) {
+            cfg = d[i + 5];
+        } else if (d[i + 1] == 4u && l >= 9u) {
+            if (m->found)
+                break;                                  /* never combine interfaces */
+            m->cfg = cfg;
+            m->iface = d[i + 2];
+            m->in_ep = m->out_ep = 0;
+            msc = d[i + 3] == 0u && d[i + 5] == 8u && d[i + 6] == 6u && d[i + 7] == 0x50u;
+        } else if (d[i + 1] == 5u && l >= 7u && msc) {
+            uint8_t ea = d[i + 2], type = d[i + 3] & 3u;
+            uint16_t mps = (uint16_t)(d[i + 4] | d[i + 5] << 8);
+            if ((ea & 15u) && !(ea & 0x70u) && type == 2u && mps == 64u) {
+                if ((ea & 0x80u) && !m->in_ep)
+                    m->in_ep = ea & 0x0Fu;
+                else if (!(ea & 0x80u) && !m->out_ep)
+                    m->out_ep = ea & 0x0Fu;
+                m->found = m->in_ep && m->out_ep;
+            }
+        }
+        i += l;
+    }
+    return m->found;
+}
+#endif

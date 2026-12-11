@@ -55,6 +55,26 @@ CDC descriptor preferences can change while hosting; they apply on return to dev
 mode without touching host DMA. USB device audio services stay gated by `usb.up` and
 `usb.config`, both zero while hosting. Keep using the existing `RING_PUBLISH()` barrier.
 
+## Mass storage (USB sticks and card readers)
+
+With `FELUCCA_USB_HOST_MSC=1` too, a device with no MIDI interface is probed for a bulk-only mass-storage
+interface (class 8, subclass 6 SCSI, protocol 0x50; both bulk endpoints 64 bytes). Found, it is configured and
+`usb_host_message()` reports `UH_MSG_MSC`. A MIDI interface wins when a device has both; behind a hub the first
+usable device wins. The session belongs to the main loop: the 2 kHz poll only watches the cable for it.
+
+The class's commands are the caller's (SCSI in CBWs). The transport, main loop only, while `usb_msc_ready()`:
+
+- `usb_msc_out(p, n)`: n bytes out (a CBW, a write's data), each 64-byte packet waited for until ACKed.
+- `usb_msc_rx_req(p, room)` then `usb_msc_rx_poll(room, &done)`: one packet in, asked for and looked at without
+  waiting (the controller keeps asking while the device NAKs). It lands in `p` by DMA when `p` is word-aligned
+  with 64 bytes of room, else through a bounce buffer. `usb_msc_rx(p, n, ms)` waits for a whole transfer.
+- `usb_msc_clear(in)`: CLEAR_FEATURE(ENDPOINT_HALT) after a stall (`USB_MSC_STALL`); `usb_msc_reset()`: the
+  reset recovery (BOT 5.3.4).
+- `USB_MSC_GONE`: 16 errors in a row, 500 ms without an ACK or a packet, or the cable pulled. The session ends and
+  `usb_host_task` looks for the device again (`UH_MSG_LOST`, then `UH_MSG_MSC`).
+
+The port gives no 5 V: a stick or reader needs a powered OTG Y-cable or a powered hub.
+
 ## Devices and power
 
 Full-speed USB MIDI 1.0 streaming interfaces, bulk or interrupt IN and/or OUT, are

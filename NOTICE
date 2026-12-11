@@ -62,6 +62,13 @@ Melodee copies remain GPL-3.0-only. chip/usb.c retains Felucca's device code, wi
 MPL-2.0 integration by Kerem Kilic. The host's register sequences follow the public
 AC79 SDK; no SDK implementation source is copied into this port.
 
+The host's mass-storage class (FELUCCA_USB_HOST_MSC: uh_parse_msc in chip/usb_host_desc.h, the device's
+detection and its bulk-only transport in chip/usb_host.c, the stick in tests/usb_host_test.c) follows MDJ's
+(https://mdj.mlcmgmt.workers.dev, its felucca-bsp.patch of 2026-12-07, Copyright (C) 2026 the MDJ contributors,
+MPL-2.0), adapted: the packet calls that do not wait, packets straight into the caller's buffer, and the stick
+model's disk are new. It speaks the public USB Mass Storage Class Bulk-Only Transport 1.0; nothing
+vendor-supplied is copied.
+
 The Bluetooth radio drivers (chip/fm1_ble.h, chip/fm1_ble_rf.h, chip/fm1_bredr.h) come from Optimist
 (https://github.com/w0ts/optimist) by Henri David (hdavid), offered under GPL-3.0-only OR MPL-2.0
 (https://github.com/w0ts/optimist/issues/55) and taken here under MPL-2.0. chip/ble_rf_tables_v15.h is

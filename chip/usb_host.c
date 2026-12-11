@@ -22,12 +22,19 @@
  * per-endpoint function address), RXMAXP is 0xFF as everywhere in this firmware. Not driven: VBUS (the port
  * needs outside power, e.g. a powered hub), low-speed devices. OUT drains the existing MIDI output queue only
  * after the target ACKs; no SysEx/editor traffic is sent to attached devices.
- * Host OUT has SIE-model coverage; physical validation of this port is pending: see docs/USB_HOST.md. */
+ * Host OUT has SIE-model coverage; physical validation of this port is pending: see docs/USB_HOST.md.
+ *
+ * FELUCCA_USB_HOST_MSC=1 (off by default) adds the mass-storage class: a device with no MIDI interface is probed for a
+ * bulk-only one (a USB stick, a card reader: uh_parse_msc), configured, and its two bulk endpoints become host EP1's
+ * halves (UH_MSG_MSC). That session belongs to the MAIN LOOP: usb_msc_* below send the commands and move the packets,
+ * and the 2 kHz poll only watches the cable for it. The class's commands (SCSI) are the caller's. The device detection
+ * and the transport after MDJ's (see NOTICE); the packet calls that do not wait (usb_msc_rx_req / _rx_poll) are new. */
 #if FELUCCA_USB_HOST
 #include "usb_host_desc.h"
 
 enum { S_DEVCTL = 15, S_TXTYPE = 24, S_TXINTERVAL = 25, S_RXTYPE = 26, S_RXINTERVAL = 27 };
-enum { UH_MSG_NONE, UH_MSG_ON, UH_MSG_OFF, UH_MSG_MIDI, UH_MSG_NOMIDI, UH_MSG_LOW, UH_MSG_LOST };
+enum { UH_MSG_NONE, UH_MSG_ON, UH_MSG_OFF, UH_MSG_MIDI, UH_MSG_NOMIDI, UH_MSG_LOW, UH_MSG_LOST, UH_MSG_MSC };
+enum { UH_DEV_NONE, UH_DEV_MIDI, UH_DEV_MSC };           /* what uh_probe found and configured */
 #define UH_FIRST_ADDR 1u
 #define UH_MAX_ERRORS 16u
 #define UH_ROOT_TRIES 5u                                /* resets of a device that does not answer at all (uh_connect) */
@@ -48,6 +55,14 @@ static struct {
     uint32_t t_ms, retry_ms;
     uint32_t tx_ms, hub_poll_ms;
     volatile uint32_t pkts, events;
+#if FELUCCA_USB_HOST_MSC
+    volatile uint8_t msc;                               /* run is a mass-storage session: its endpoints are the main loop's */
+    uint8_t msc_in, msc_out, msc_if, mps0;              /* its bulk endpoints, interface, EP0 packet size */
+    uint8_t *rx_to;                                     /* usb_msc_rx_req's buffer: the packet lands here */
+    uint8_t rx_bounce;                                  /* ... through uh_rx (rx_to not word-aligned) */
+    uint8_t rx_errors;
+    uint32_t rx_ms;                                     /* when the request was made */
+#endif
 } uh;
 
 /* Raw input (usb_host_raw): the device's USB-MIDI event packets as they come, every cable, SysEx too, for an application
@@ -213,7 +228,8 @@ static void uh_name_read(uint8_t addr, uint8_t mps)     /* main loop, after SET_
 static int uh_hub_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m);
 
 /* The device at address 0 (just reset): give it an address, read its configuration, and if it has a USB-MIDI
- * streaming interface select it. 1 = found, 0 = no (including a hub below depth 0 and a device that fails). */
+ * streaming interface (or, with FELUCCA_USB_HOST_MSC, a bulk-only mass-storage one) select it. UH_DEV_MIDI,
+ * UH_DEV_MSC, or UH_DEV_NONE (0: including a hub below depth 0 and a device that fails). */
 static int uh_probe(uint8_t depth, uh_midi_t *m)
 {
     uint8_t d8[8], mps, cls, addr = uh.next_addr++;
@@ -243,8 +259,24 @@ static int uh_probe(uint8_t depth, uh_midi_t *m)
     }
     if (cls == 9u)                                      /* a hub */
         return depth == 0u ? uh_hub_probe(addr, mps, uh_cfg[5], m) : 0;
-    if (!uh_parse_midi(uh_cfg, total, m))
-        return 0;
+    if (!uh_parse_midi(uh_cfg, total, m)) {
+#if FELUCCA_USB_HOST_MSC
+        uh_msc_t ms;
+        if (!uh_parse_msc(uh_cfg, total, &ms) || uh_ctl(addr, 0x00, 9, ms.cfg, 0, 0, 0, mps) < 0)
+            return UH_DEV_NONE;                         /* (SET_CONFIGURATION refused) */
+#if FELUCCA_USB_HOST_NAME
+        uh_name_read(addr, mps);
+#endif
+        uh.dev = addr;
+        uh.mps0 = mps;
+        uh.msc_in = ms.in_ep;
+        uh.msc_out = ms.out_ep;
+        uh.msc_if = ms.iface;
+        return UH_DEV_MSC;
+#else
+        return UH_DEV_NONE;
+#endif
+    }
     if (uh_ctl(addr, 0x00, 9, m->cfg, 0, 0, 0, mps) < 0)   /* SET_CONFIGURATION */
         return 0;
     if (m->alt && uh_ctl(addr, 0x01, 11, m->alt, m->iface, 0, 0, mps) < 0)   /* SET_INTERFACE */
@@ -253,7 +285,7 @@ static int uh_probe(uint8_t depth, uh_midi_t *m)
     uh_name_read(addr, mps);
 #endif
     uh.dev = addr;
-    return 1;
+    return UH_DEV_MIDI;
 }
 
 /* Probe only this downstream port; keep the hub and the other devices configured. Each port reuses its
@@ -316,8 +348,8 @@ static int uh_hub_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m)
     for (p = 1; p <= ports; p++) {
         if (!uh_hub_status(p, b))
             return 0;
-        if (uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), m))
-            return 1;
+        if ((good = (uint32_t)uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), m)) != 0)
+            return (int)good;                           /* (the class found) */
     }
     return 0;
 }
@@ -356,11 +388,64 @@ static void uh_start_ep(const uh_midi_t *m)
     uh.run = 1;
 }
 
+#if FELUCCA_USB_HOST_MSC
+/* A mass-storage session: EP1's halves as the device's bulk endpoints, toggles fresh (bulk-only transport carries them
+ * across its phases: cleared only here and by usb_msc_reset). From here the endpoints are the main loop's. */
+static void uh_msc_start(void)
+{
+    sie_wr(S_FADDR, uh.dev);
+    sie_wr(S_INDEX, 1);
+    fm1_usb_ep_rxbuf(1, uh_rx);
+    sie_wr(S_RXMAXP, 0xFF);
+    sie_wr(S_RXCSR1, 0x90);                             /* clear data toggle, flush */
+    sie_wr(S_RXCSR2, 0);
+    sie_wr(S_RXTYPE, (uint32_t)(2u << 4 | uh.msc_in));  /* bulk */
+    sie_wr(S_RXINTERVAL, 0);                            /* (no NAK limit: an IN request waits for the device) */
+    fm1_usb_ep_txbuf(1, ep1tx);
+    sie_wr(S_TXMAXP, 0xFF);
+    sie_wr(S_TXCSR1, 0x48);                             /* ClrDataTog | FlushFIFO */
+    sie_wr(S_TXCSR2, 0x20);                             /* MODE: TX half of a bidirectional endpoint */
+    sie_wr(S_TXTYPE, (uint32_t)(2u << 4 | uh.msc_out));
+    sie_wr(S_TXINTERVAL, 0);
+    fm1_usb_ep_enable(1u << 1);
+    uh.in_ep = 0;                                       /* no MIDI endpoint in this session */
+    uh.out_mps = 0;
+    uh.errors = 0;
+    uh.fault = 0;
+    uh.rx_to = 0;
+    uh.msc = 1;
+    RING_PUBLISH();
+    uh.run = 1;
+}
+#endif
+
+/* The device uh_probe configured starts its session, and the application hears which. 1 when one started. */
+static int uh_device_up(int cls, const uh_midi_t *m)
+{
+#if FELUCCA_USB_HOST_MSC
+    if (cls == UH_DEV_MSC) {
+        uh_msc_start();
+        uh.msg = UH_MSG_MSC;
+        return 1;
+    }
+#endif
+    if (cls == UH_DEV_MIDI) {
+        uh_start_ep(m);
+        uh.msg = UH_MSG_MIDI;
+        return 1;
+    }
+    return 0;
+}
+
 /* Stop admitting output before discarding queued notes. The app consumes midi_usb_lost to release USB
  * input owners and arrange output cleanup, including a packet with an uncertain ACK. */
 static void uh_session_end(void)
 {
     uh.run = 0;
+#if FELUCCA_USB_HOST_MSC
+    uh.msc = 0;                                         /* its endpoints go with the session */
+    uh.rx_to = 0;
+#endif
     uh.out_mps = 0;
     uh.tx_count = 0;
     mo_r = mo_w;
@@ -415,9 +500,7 @@ static void uh_connect(void)
         if ((ok = uh_probe(0, &m)) || uh.answered)
             break;
     }
-    if (ok) {
-        uh_start_ep(&m);
-        uh.msg = UH_MSG_MIDI;
+    if (uh_device_up(ok, &m)) {
         uh.tried = 0;
     } else {
         if (!uh.tried)
@@ -507,11 +590,8 @@ static void usb_host_task(uint32_t now)
             uh.hub_poll_port = p == uh.hub_ports ? 1u : (uint8_t)(p + 1u);
             if (uh_hub_status(p, b) && (b[2] & 1u) && (b[0] & 1u) && !(b[1] & 2u)) {
                 uh_wait(100);                          /* newly attached device settles before port reset */
-                if (uh_hub_status(p, b) && uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), &m)) {
-                    uh_start_ep(&m);
-                    uh.msg = UH_MSG_MIDI;
+                if (uh_hub_status(p, b) && uh_device_up(uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), &m), &m))
                     uh.tried = 0;
-                }
             }
         }
         return;                                        /* direct failures wait for root unplug/replug */
@@ -578,6 +658,11 @@ static void uh_poll(void)
         return;
     }
     uh.line_idle = 0;
+#if FELUCCA_USB_HOST_MSC
+    if (uh.msc)
+        return;                                         /* a mass-storage session's endpoints are the main loop's: the
+                                                         * cable above is all this poll watches for it */
+#endif
     sie_wr(S_INDEX, 1);
     if (uh.out_mps) uh_tx_poll();
     if (!uh.run || !uh.in_ep) return;
@@ -640,4 +725,171 @@ static void uh_poll(void)
     if (!(csr & 0x20u))                                 /* nothing pending: ask */
         sie_wr(S_RXCSR1, 0x20u);
 }
+
+#if FELUCCA_USB_HOST_MSC
+/* ------------------------------------------- mass storage: the transport (main loop) --- */
+/* Bulk-only transport's wire, for the caller's commands (a 31-byte CBW out, the data phase, a 13-byte CSW in): main
+ * loop only, between usb_host_task calls, while usb_msc_ready(). Outgoing packets are waited for until ACKed; an
+ * incoming one is asked for (usb_msc_rx_req) and looked at (usb_msc_rx_poll) without waiting, so a caller can do other
+ * work while the device fetches its data, or wait (usb_msc_rx). A packet lands straight in the caller's buffer (by
+ * DMA) when that is word-aligned with 64 bytes of room, else in uh_rx and is copied. A stall is the protocol's
+ * (USB_MSC_STALL: the caller clears it, usb_msc_clear, and reads the CSW); 16 errors in a row or 500 ms without an
+ * ACK end the session (USB_MSC_GONE: usb_host_task looks for the device again), as the cable pulled does. */
+enum { USB_MSC_ERR = -1, USB_MSC_STALL = -2, USB_MSC_GONE = -3 };
+
+static uint32_t usb_msc_ready(void) { return uh.msc && !uh.fault; }
+
+static int uh_msc_gone(void)
+{
+    uh.rx_to = 0;
+    if (uh.msc && !uh.fault)
+        uh_fail();
+    return USB_MSC_GONE;
+}
+
+static int usb_msc_out(const void *p, uint32_t n)       /* n bytes from p, 64 a packet (the last may be shorter) */
+{
+    const uint8_t *b = (const uint8_t *)p;
+    uint32_t k, i, t, csr, errors;
+    if (!usb_msc_ready())
+        return USB_MSC_GONE;
+    sie_wr(S_FADDR, uh.dev);
+    sie_wr(S_INDEX, 1);
+    while (n) {
+        k = n > 64u ? 64u : n;
+        if ((uintptr_t)b & 3u) {
+            for (i = 0; i < k; i++)
+                ep1tx[i] = b[i];
+            fm1_usb_ep_send(1, ep1tx, k);
+        } else {
+            fm1_usb_ep_send(1, (void *)(uintptr_t)b, k);   /* (straight from the caller's buffer) */
+        }
+        sie_wr(S_TXCSR1, 0x01u);                        /* TxPktRdy */
+        t = fm1_ms;
+        errors = 0;
+        for (;;) {
+            csr = sie_rd(S_TXCSR1);
+            if (csr & 0x20u) {                          /* RxStall: the endpoint halted */
+                sie_wr(S_TXCSR1, 0);
+                return USB_MSC_STALL;
+            }
+            if (csr & 0x84u) {                          /* Error / NAK timeout: the same packet again */
+                if ((csr & 0x04u) && ++errors >= UH_MAX_ERRORS)
+                    return uh_msc_gone();
+                sie_wr(S_TXCSR1, 0x01u);
+            } else if (!(csr & 0x03u)) {
+                break;                                  /* TxPktRdy and FIFONotEmpty clear: ACKed */
+            }
+            if (fm1_ms - t > 500u || !usb_msc_ready())
+                return uh_msc_gone();
+            fm1_wdt_feed();
+        }
+        b += k;
+        n -= k;
+    }
+    return 0;
+}
+
+static void usb_msc_rx_req(void *p, uint32_t room)       /* ask for the next IN packet, into p (room bytes there) */
+{
+    uh.rx_to = (uint8_t *)p;
+    uh.rx_bounce = ((uintptr_t)p & 3u) || room < 64u;
+    uh.rx_errors = 0;
+    uh.rx_ms = fm1_ms;
+    sie_wr(S_FADDR, uh.dev);
+    sie_wr(S_INDEX, 1);
+    fm1_usb_ep_rxbuf(1, uh.rx_bounce ? uh_rx : p);
+    sie_wr(S_RXCSR1, 0x20u);                            /* ReqPkt: the controller asks until the device answers */
+}
+
+/* the asked-for packet: its length (> 0: it is in the buffer; a zero-length packet reads 0 with *done set too),
+ * 0 not yet, < 0 USB_MSC_*. room: as given to usb_msc_rx_req (what a bounced packet copies at most) */
+static int usb_msc_rx_poll(uint32_t room, uint32_t *done)
+{
+    uint32_t csr, n, i;
+    *done = 0;
+    if (!uh.rx_to)
+        return USB_MSC_ERR;
+    if (!usb_msc_ready())
+        return uh_msc_gone();
+    sie_wr(S_INDEX, 1);
+    csr = sie_rd(S_RXCSR1);
+    if (csr & 0x40u) {                                  /* RxStall */
+        sie_wr(S_RXCSR1, 0);
+        uh.rx_to = 0;
+        return USB_MSC_STALL;
+    }
+    if (csr & 0x0Cu) {                                  /* Error / DataError: asked again, the toggle kept */
+        if (++uh.rx_errors >= UH_MAX_ERRORS)
+            return uh_msc_gone();
+        sie_wr(S_RXCSR1, 0x20u);
+        return 0;
+    }
+    if (!(csr & 0x01u))
+        return 0;
+    n = sie_rd(S_RXCOUNT1) | (sie_rd(S_RXCOUNT2) << 8);
+    if (n > 64u)
+        n = 64u;
+    fm1_usb_rx_sync();
+    if (uh.rx_bounce)
+        for (i = 0; i < n && i < room; i++)
+            uh.rx_to[i] = uh_rx[i];
+    sie_wr(S_RXCSR1, 0x10u);                            /* the packet released */
+    uh.rx_to = 0;
+    *done = 1;
+    return (int)n;
+}
+
+/* an IN transfer of up to n bytes into p, waited for (ms per packet): the bytes, < 0 USB_MSC_*. A short packet ends
+ * it (the device's data phase, or a CSW). */
+static int usb_msc_rx(void *p, uint32_t n, uint32_t ms)
+{
+    uint8_t *b = (uint8_t *)p;
+    uint32_t got = 0, done, room;
+    int r;
+    while (got < n) {
+        room = n - got;
+        usb_msc_rx_req(b + got, room);
+        for (;;) {
+            r = usb_msc_rx_poll(room, &done);
+            if (r < 0)
+                return r;
+            if (done)
+                break;
+            if (fm1_ms - uh.rx_ms > ms)
+                return uh_msc_gone();
+            fm1_wdt_feed();
+        }
+        got += (uint32_t)r;
+        if (r < 64)
+            break;
+    }
+    return (int)got;
+}
+
+/* CLEAR_FEATURE(ENDPOINT_HALT) on the bulk IN (in 1) or OUT endpoint, its data toggle started over */
+static int usb_msc_clear(uint32_t in)
+{
+    int r;
+    if (!usb_msc_ready())
+        return USB_MSC_GONE;
+    r = uh_ctl(uh.dev, 0x02, 1, 0, (uint16_t)(in ? 0x80u | uh.msc_in : uh.msc_out), 0, 0, uh.mps0);
+    sie_wr(S_FADDR, uh.dev);
+    sie_wr(S_INDEX, 1);
+    sie_wr(in ? S_RXCSR1 : S_TXCSR1, in ? 0x90u : 0x48u);   /* clear data toggle, flush */
+    return r < 0 ? USB_MSC_ERR : 0;
+}
+
+/* bulk-only transport's reset recovery (BOT 1.0 5.3.4): the class reset, then both endpoints' halts cleared */
+static int usb_msc_reset(void)
+{
+    int r;
+    if (!usb_msc_ready())
+        return USB_MSC_GONE;
+    r = uh_ctl(uh.dev, 0x21, 0xFF, 0, uh.msc_if, 0, 0, uh.mps0);   /* BULK-ONLY MASS STORAGE RESET */
+    if (usb_msc_clear(1) || usb_msc_clear(0) || r < 0)
+        return usb_msc_ready() ? USB_MSC_ERR : USB_MSC_GONE;
+    return 0;
+}
+#endif /* FELUCCA_USB_HOST_MSC */
 #endif /* FELUCCA_USB_HOST */
