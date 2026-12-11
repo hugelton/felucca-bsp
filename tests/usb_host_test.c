@@ -1022,6 +1022,7 @@ static void test_keyboard(int via_hub)
            via_hub ? "behind a hub" : "direct");
 }
 
+#if FELUCCA_USB_HOST_RAW
 static void test_raw(void)
 {
     uint32_t p = 0;
@@ -1076,6 +1077,7 @@ static void test_raw(void)
     usb.up = 0;
     puts("USB host: raw input: every packet, padding left out, back-pressure, off again: OK");
 }
+#endif
 
 static void test_no_midi(void)
 {
@@ -1606,7 +1608,9 @@ int main(void)
     test_device_mode_untouched();
     test_keyboard(0);
     test_keyboard(1);
+#if FELUCCA_USB_HOST_RAW
     test_raw();
+#endif
     test_no_midi();
     test_idle_hub(0);
     test_idle_hub(1);

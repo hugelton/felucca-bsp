@@ -70,6 +70,10 @@ static struct {
  * that speaks to the device itself (a Launchpad's pads and its Programmer-mode answer); they then do not reach the MIDI
  * input ring. One writer (uh_poll, TIMER5), one reader (the main loop, usb_host_rx): nothing is masked. Empty packets
  * (CIN 0, a device's padding) are left out. A full ring keeps the USB packet in the endpoint until there is room. */
+#ifndef FELUCCA_USB_HOST_RAW
+#define FELUCCA_USB_HOST_RAW 1                          /* 0: no raw input (its ring's 256 B of RAM): usb_host_rx never has a packet */
+#endif
+#if FELUCCA_USB_HOST_RAW
 #define UH_RAW_N 64u                                    /* a power of two */
 static uint32_t uh_raw_q[UH_RAW_N];
 static volatile uint32_t uh_raw_w, uh_raw_r;
@@ -94,6 +98,10 @@ static int usb_host_rx(uint32_t *pkt)                   /* main loop: the oldest
     uh_raw_r = r + 1u;
     return 1;
 }
+#else
+static void usb_host_raw(uint32_t on) { (void)on; }
+static int usb_host_rx(uint32_t *pkt) { (void)pkt; return 0; }
+#endif
 
 /* Main-loop request only. usb_host_task performs the actual mode transition. */
 static void usb_host_switch(uint32_t on) { if (!usb.detached) uh.want = on != 0; }
@@ -688,6 +696,7 @@ static void uh_poll(void)
         if (n > 64u)
             n = 64u;
         fm1_usb_rx_sync();
+#if FELUCCA_USB_HOST_RAW
         if (uh_raw) {                                   /* the application's: every packet as it came (usb_host_raw) */
             if (UH_RAW_N - (uh_raw_w - uh_raw_r) < 16u)
                 return;                                 /* its ring too full: the packet stays, retried next poll */
@@ -707,6 +716,7 @@ static void uh_poll(void)
             sie_wr(S_RXCSR1, 0x20u);
             return;
         }
+#endif
 #ifndef FELUCCA_LOADER
         if (MQ - (mi_w - mi_r) < EP1_ROOM)
             return;                                     /* ring too full: the packet stays, retried next poll */
@@ -741,6 +751,7 @@ static void uh_poll(void)
 enum { USB_MSC_ERR = -1, USB_MSC_STALL = -2, USB_MSC_GONE = -3 };
 
 static uint32_t usb_msc_ready(void) { return uh.msc && !uh.fault; }
+static const uint8_t *usb_msc_rx_buf(void) { return uh_rx; }   /* a packet asked for into 0 (usb_msc_rx_req) */
 /* this session's number (0: none): another number is another session, perhaps another drive */
 static uint32_t usb_msc_session(void) { return usb_msc_ready() ? uh.msc_gen : 0u; }
 
@@ -795,8 +806,13 @@ static int usb_msc_out(const void *p, uint32_t n)       /* n bytes from p, 64 a 
     return 0;
 }
 
-static void usb_msc_rx_req(void *p, uint32_t room)       /* ask for the next IN packet, into p (room bytes there) */
+/* ask for the next IN packet, into p (room bytes there); p 0: it stays in usb_msc_rx_buf() (64 bytes) */
+static void usb_msc_rx_req(void *p, uint32_t room)
 {
+    if (!p) {
+        p = uh_rx;
+        room = 64u;
+    }
     uh.rx_to = (uint8_t *)p;
     uh.rx_bounce = ((uintptr_t)p & 3u) || room < 64u;
     uh.rx_errors = 0;
