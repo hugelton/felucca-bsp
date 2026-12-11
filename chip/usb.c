@@ -2337,6 +2337,13 @@ static void ota_idle(void);
 static int ota_wire_send(const uint8_t *p, uint32_t n)   /* F0..F7 -> USB-MIDI SysEx packets */
 {
     uint32_t i = 0, t0 = ota_now_ms();
+#ifdef FELUCCA_SX_SEND_HOOK
+    {   /* the firmware's: another way out for this frame (its answer over Bluetooth); -2 leaves it to USB */
+        int r = FELUCCA_SX_SEND_HOOK(p, n);
+        if (r != -2)
+            return r;
+    }
+#endif
     sx_busy = 1;
     while (i < n) {
         uint32_t k = n - i >= 3u ? 3u : n - i, pkt;
