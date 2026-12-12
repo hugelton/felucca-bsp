@@ -97,8 +97,8 @@ The driver rejects access before changing SFC or flash pins unless:
 - The caller is CPU0 with global interrupts masked: ICFG bit 8 (`irq_save`, the
   SDK's `local_irq_save`) or bit 9 (`cli`) clear, as the SDK's `cpu_irq_disabled`.
 - In a build with the second core (`FM1_CPU1`, defined before the first BSP
-  header): CPU1 is held/off, or the BSP worker has acknowledged its RAM-only idle
-  state. A build without it never starts CPU1 and does not check it.
+  header): CPU1 is held (C1_CON bit 1), or the BSP worker has acknowledged its
+  RAM-only idle state. A build without it never starts CPU1 and does not check it.
 
 `fm1_cpu1_run()` revokes idle permission before publishing a job. The RAM worker
 publishes idle after the job's final barrier and before publishing completion,

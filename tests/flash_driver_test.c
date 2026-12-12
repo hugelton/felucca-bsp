@@ -56,7 +56,8 @@ static void reset(void)
     for (i = 0; i < 9; i++) regs[i] = 0x12300000u + i;
     regs[5] = 0x4000u;
     enc = 0xA1u;
-    cfg = core = c1 = syncs = flushes = fm1_flash_cpu1_idle = 0;
+    cfg = core = syncs = flushes = fm1_flash_cpu1_idle = 0;
+    c1 = 0x01000002u;                              /* CPU1 held, as an FM-1 reads C1_CON after a reset */
 }
 
 static void refused(int expected)
@@ -85,6 +86,8 @@ int main(void)
     refused(FL_ERR_BUSY); /* wrong core */
     reset(); c1 = 8;
     refused(FL_ERR_BUSY); /* CPU1 running with no idle acknowledgement */
+    reset(); c1 = 0x01000000u;
+    refused(FL_ERR_BUSY); /* the same as an FM-1 reads it (C1_CON bit 3 is 0 while CPU1 runs) */
     CHECK(fl_plain_window_init() == FL_ERR_BUSY && enc == 0xA1u);
     reset(); regs[0] = 6u << 8;
     refused(FL_ERR_MODE); /* unsupported XIP mode */
