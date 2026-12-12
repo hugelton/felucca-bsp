@@ -587,6 +587,8 @@ static uint32_t sx_seen_n;
 const char *test_serial_fn(void) { return "0123456789ABCDEF"; }   /* FELUCCA_USB_SERIAL_FN: this device's serial number */
 #define FELUCCA_USB_SERIAL_FN test_serial_fn
 #endif
+static uint32_t irq_save(void) { return 0; }           /* (the firmware's fm1_flash_access.h: nothing to hold off here) */
+static void irq_restore(uint32_t f) { (void)f; }
 #include "../chip/usb.c"
 
 /* ------------------------------------------- the device's descriptors --- */

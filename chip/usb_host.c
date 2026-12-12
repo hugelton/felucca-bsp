@@ -68,10 +68,15 @@ static struct {
     uint8_t *rx_to;                                     /* usb_msc_rx_req's buffer: the packet lands here */
     uint8_t rx_bounce;                                  /* ... through uh_rx (rx_to not uh_dma_ok, or short) */
     uint8_t rx_errors;
+    volatile uint8_t x_live;                            /* usb_msc_rx's transfer under way */
+    int8_t x_res;                                       /* ... ended: 0, or USB_MSC_* */
     uint32_t rx_ms;                                     /* when the request was made */
     uint32_t msc_gen;                                   /* sessions started (usb_msc_session) */
 #endif
 } uh;
+#if FELUCCA_USB_HOST_MSC
+static uint32_t uh_x_left;                              /* usb_msc_rx's transfer: bytes still wanted (they go to rx_to) */
+#endif
 
 /* Raw input (usb_host_raw): the device's USB-MIDI event packets as they come, every cable, SysEx too, for an application
  * that speaks to the device itself (a Launchpad's pads and its Programmer-mode answer); they then do not reach the MIDI
@@ -463,6 +468,7 @@ static void uh_session_end(void)
 #if FELUCCA_USB_HOST_MSC
     uh.msc = 0;                                         /* its endpoints go with the session */
     uh.rx_to = 0;
+    uh.x_live = 0;
 #endif
     uh.out_mps = 0;
     uh.tx_count = 0;
@@ -881,31 +887,115 @@ static int usb_msc_rx_poll(uint32_t room, uint32_t *done)
     return (int)n;
 }
 
-/* an IN transfer of up to n bytes into p, waited for (ms per packet): the bytes, < 0 USB_MSC_*. A short packet ends
- * it (the device's data phase, or a CSW). */
+/* An IN transfer of up to n bytes into p (usb_msc_rx): moved packet by packet by its caller's wait and by usb_msc_tick
+ * (the 10 kHz tick, nested in the audio render too). The render holds the main loop for milliseconds at a time; with
+ * the main loop alone asking for each packet the bus sat idle meanwhile (a chord on the FM-1: 250 us a packet instead
+ * of 77, 2026-12-12). Each look (uh_x_step) runs with the interrupts off, so the tick and the caller never meet in the
+ * SIE; outside a transfer the tick does nothing. A short packet ends it (the device's data phase, or a CSW). Its
+ * state: rx_to, uh_x_left, x_live, x_res. */
+
+static void uh_x_ask(void)                              /* the next packet asked for (interrupts off) */
+{
+    uh.rx_bounce = !uh_dma_ok(uh.rx_to) || uh_x_left < 64u;
+    sie_wr(S_FADDR, uh.dev);
+    sie_wr(S_INDEX, 1);
+    fm1_usb_ep_rxbuf(1, uh.rx_bounce ? uh_rx : uh.rx_to);
+    sie_wr(S_RXCSR1, 0x20u);                            /* ReqPkt */
+}
+
+static void uh_x_end(int res)
+{
+    uh.x_res = (int8_t)res;
+    uh.x_live = 0;
+}
+
+static void uh_x_step(void)                             /* one look at the transfer (interrupts off) */
+{
+    uint32_t csr, n, i;
+    if (!uh.x_live)
+        return;
+    if (!usb_msc_ready()) {
+        uh_x_end(USB_MSC_GONE);
+        return;
+    }
+    sie_wr(S_INDEX, 1);
+    csr = sie_rd(S_RXCSR1);
+    if (csr & 0x40u) {                                  /* RxStall */
+        sie_wr(S_RXCSR1, 0);
+        uh_x_end(USB_MSC_STALL);
+        return;
+    }
+    if (csr & 0x0Cu) {                                  /* Error / DataError: asked again, the toggle kept */
+        if (++uh.rx_errors >= UH_MAX_ERRORS)
+            uh_x_end(USB_MSC_GONE);
+        else
+            sie_wr(S_RXCSR1, 0x20u);
+        return;
+    }
+    if (!(csr & 0x01u))
+        return;
+    n = sie_rd(S_RXCOUNT1) | (sie_rd(S_RXCOUNT2) << 8);
+    if (n > 64u)
+        n = 64u;
+    fm1_usb_rx_sync();
+    if (uh.rx_bounce)
+        for (i = 0; i < n && i < uh_x_left; i++)
+            uh.rx_to[i] = uh_rx[i];
+    sie_wr(S_RXCSR1, 0x10u);                            /* the packet released */
+    uh.rx_errors = 0;
+    uh.rx_ms = fm1_ms;                                  /* (the deadline is a packet's) */
+    i = n < uh_x_left ? n : uh_x_left;
+    uh.rx_to += i;
+    uh_x_left -= i;
+    if (n < 64u || !uh_x_left)
+        uh_x_end(0);
+    else
+        uh_x_ask();
+}
+
+static void usb_msc_tick(void)                          /* TIMER5, every tick, nested in the render or not */
+{
+    if (uh.x_live) {
+        const uint32_t f = irq_save();
+        uh_x_step();
+        irq_restore(f);
+    }
+}
+
+/* the transfer, waited for (ms per packet): the bytes, < 0 USB_MSC_* */
 static int usb_msc_rx(void *p, uint32_t n, uint32_t ms)
 {
-    uint8_t *b = (uint8_t *)p;
-    uint32_t got = 0, done, room;
-    int r;
-    while (got < n) {
-        room = n - got;
-        usb_msc_rx_req(b + got, room);
-        for (;;) {
-            r = usb_msc_rx_poll(room, &done);
-            if (r < 0)
-                return r;
-            if (done)
-                break;
-            if (fm1_ms - uh.rx_ms > ms)
-                return uh_msc_gone();
-            fm1_wdt_feed();
-        }
-        got += (uint32_t)r;
-        if (r < 64)
+    uint32_t f;
+    if (!usb_msc_ready())
+        return uh_msc_gone();
+    if (!n)
+        return 0;
+    f = irq_save();
+    uh.rx_errors = 0;
+    uh.rx_ms = fm1_ms;
+    uh.rx_to = (uint8_t *)p;
+    uh_x_left = n;
+    uh_x_ask();
+    uh.x_live = 1;
+    irq_restore(f);
+    for (;;) {
+        f = irq_save();
+        uh_x_step();
+        irq_restore(f);
+        if (!uh.x_live)
             break;
+        if (fm1_ms - uh.rx_ms > ms) {
+            f = irq_save();
+            uh.x_live = 0;
+            irq_restore(f);
+            return uh_msc_gone();
+        }
+        fm1_wdt_feed();
     }
-    return (int)got;
+    uh.rx_to = 0;
+    if (uh.x_res == USB_MSC_GONE)
+        return uh_msc_gone();
+    return uh.x_res ? uh.x_res : (int)(n - uh_x_left);
 }
 
 /* CLEAR_FEATURE(ENDPOINT_HALT) on the bulk IN (in 1) or OUT endpoint, its data toggle started over */
