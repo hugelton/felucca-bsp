@@ -42,6 +42,12 @@
 enum { S_DEVCTL = 15, S_TXTYPE = 24, S_TXINTERVAL = 25, S_RXTYPE = 26, S_RXINTERVAL = 27 };
 enum { UH_MSG_NONE, UH_MSG_ON, UH_MSG_OFF, UH_MSG_MIDI, UH_MSG_NOMIDI, UH_MSG_LOW, UH_MSG_LOST, UH_MSG_MSC };
 enum { UH_DEV_NONE, UH_DEV_MIDI, UH_DEV_MSC };           /* what uh_probe found and configured */
+/* the kind a hub's scan takes first (usb_host_prefer): one device runs at a time, so with a MIDI device and a drive on
+ * one hub, this one; none of it there, the first the host can run. MIDI unless the application says otherwise */
+static uint8_t uh_prefer = UH_DEV_MIDI;
+#if FELUCCA_USB_HOST_MSC
+static void usb_host_prefer(uint32_t cls) { uh_prefer = (uint8_t)cls; }
+#endif
 #define UH_FIRST_ADDR 1u
 #define UH_MAX_ERRORS 16u
 #define UH_ROOT_TRIES 5u                                /* resets of a device that does not answer at all (uh_connect) */
@@ -366,11 +372,20 @@ static int uh_hub_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m)
     uh.hub_ports = ports;
     uh.hub_poll_port = 1;
     uh.hub_poll_ms = fm1_ms;
-    for (p = 1; p <= ports; p++) {
-        if (!uh_hub_status(p, b))
-            return 0;
-        if ((good = (uint32_t)uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), m)) != 0)
-            return (int)good;                           /* (the class found) */
+    {
+        uint8_t alt = 0;                                /* the first port with another kind than the one preferred */
+        for (p = 1; p <= ports; p++) {
+            if (!uh_hub_status(p, b))
+                return 0;
+            if ((good = (uint32_t)uh_hub_port_probe(p, (uint32_t)(b[0] | b[1] << 8), m)) != 0) {
+                if (good == uh_prefer)
+                    return (int)good;                   /* (the class found) */
+                if (!alt)
+                    alt = p;
+            }
+        }
+        if (alt && uh_hub_status(alt, b))               /* (none of the kind preferred: the other, probed again) */
+            return uh_hub_port_probe(alt, (uint32_t)(b[0] | b[1] << 8), m);
     }
     return 0;
 }
