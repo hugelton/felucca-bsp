@@ -307,6 +307,8 @@ static void bot_in(void)                                /* an IN request pending
     n = bot_len - bot_pos > 64u ? 64u : bot_len - bot_pos;
     assert(ep_radr[1]);
     memcpy(ep_radr[1], bot_src + bot_pos, n);
+    if (n == 64u)
+        memset((uint8_t *)ep_radr[1] + n, 0xDB, 4);     /* (the controller's DMA writes 4 bytes past a full packet) */
     bot_pos += n;
     bot_in_pkts++;
     regs[1][22] = (uint8_t)n;
@@ -1657,6 +1659,15 @@ static void test_msc(int via_hub)
     memset(cram, 0, sizeof cram);
     assert(t_rw(0x28, 9, 2, cram) == 0 && !memcmp(cram, w, sizeof cram));
     assert(cram_dma == 0);
+    /* nothing past the buffer's end is written, though the DMA writes past a full packet: the last one goes through uh_rx
+     * (LOOM-8 SD 2026-12-12: the pump's reads into 8 KB of its pool damaged the sample data after them, clicks) */
+    {
+        static uint8_t g[3 * 512 + 8] __attribute__((aligned(4)));
+        memset(g, 0x5A, sizeof g);
+        assert(t_rw(0x28, 5, 3, g) == 0 && !memcmp(g, w, 3 * 512));
+        for (i = 0; i < 8; i++)
+            assert(g[3 * 512 + i] == 0x5A);
+    }
     /* a slow stick: the request stays pending and the caller is not held */
     bot_delay_set = 5;
     cb[0] = 0x28, cb[8] = 1;
@@ -1665,7 +1676,7 @@ static void test_msc(int via_hub)
         memcpy(cbw + 15, cb, 10);
         assert(usb_msc_out(cbw, 31) == 0);
         usb_msc_rx_req(r, 64);
-        assert(ep_radr[1] == r);                       /* (main RAM, aligned: straight in by DMA) */
+        assert(ep_radr[1] != r);                       /* (room for the packet alone: through uh_rx) */
         for (i = 0; (n = usb_msc_rx_poll(64, &done)) == 0; i++)
             assert(!done && i < 10);
         assert(i >= 3 && n == 64 && done && !memcmp(r, bot_img, 64));   /* (NAKed a while, then the packet) */

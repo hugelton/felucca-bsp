@@ -1108,7 +1108,7 @@ static void uh_poll(void)
  * loop only, between usb_host_task calls, while usb_msc_ready(). Outgoing packets are waited for until ACKed; an
  * incoming one is asked for (usb_msc_rx_req) and looked at (usb_msc_rx_poll) without waiting, so a caller can do other
  * work while the device fetches its data, or wait (usb_msc_rx). A packet lands straight in the caller's buffer (by
- * DMA) when that is word-aligned in main SRAM with 64 bytes of room (uh_dma_ok), else in uh_rx and is copied (an
+ * DMA) when that is word-aligned in main SRAM (uh_dma_ok) with UH_RX_ROOM bytes of room, else in uh_rx and is copied (an
  * outgoing one through ep1tx). A stall is the protocol's (USB_MSC_STALL: the caller clears it, usb_msc_clear, and reads the CSW); 16 errors in a row or 500 ms without an
  * ACK end the session (USB_MSC_GONE: usb_host_task looks for the device again), as the cable pulled does. */
 enum { USB_MSC_ERR = -1, USB_MSC_STALL = -2, USB_MSC_GONE = -3 };
@@ -1120,6 +1120,9 @@ static uint32_t usb_msc_ready(void) { return uh.msc && !uh.fault; }
 #ifndef UH_DMA_RAM
 #define UH_DMA_RAM(a) ((a) >= 0x01C00000u && (a) < 0x01C80000u)   /* (the host tests model their own) */
 #endif
+/* a full packet's room: the DMA writes past its 64 bytes, up to 4 more (why every receive buffer here is 64 + 4). So a
+ * transfer's last full packet goes through uh_rx: straight in, it damaged what follows the caller's buffer */
+#define UH_RX_ROOM (64u + 4u)
 static int uh_dma_ok(const void *p)
 {
     const uintptr_t a = (uintptr_t)p;
@@ -1188,7 +1191,7 @@ static void usb_msc_rx_req(void *p, uint32_t room)
         room = 64u;
     }
     uh.rx_to = (uint8_t *)p;
-    uh.rx_bounce = !uh_dma_ok(p) || room < 64u;
+    uh.rx_bounce = !uh_dma_ok(p) || room < UH_RX_ROOM;
     uh.rx_errors = 0;
     uh.rx_ms = fm1_ms;
     sie_wr(S_FADDR, uh_d[0].dev);
@@ -1244,7 +1247,7 @@ static int usb_msc_rx_poll(uint32_t room, uint32_t *done)
 
 static void uh_x_ask(void)                              /* the next packet asked for (interrupts off) */
 {
-    uh.rx_bounce = !uh_dma_ok(uh.rx_to) || uh_x_left < 64u;
+    uh.rx_bounce = !uh_dma_ok(uh.rx_to) || uh_x_left < UH_RX_ROOM;
     sie_wr(S_FADDR, uh_d[0].dev);
     sie_wr(S_INDEX, 1);
     fm1_usb_ep_rxbuf(1, uh.rx_bounce ? uh_rx[0] : uh.rx_to);
