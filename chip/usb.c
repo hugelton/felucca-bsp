@@ -2543,6 +2543,41 @@ static __attribute__((unused)) void usb_mirror_pump(void)
 }
 #endif
 
+#if FELUCCA_OTA
+/* a long run of SysEx frames from the main loop (fm1-base files.c's streamed read): each packet queued as
+ * ota_wire_send queues them, and EP1's next packet sent as soon as the last has gone (usb_sx_pump), so the host sets
+ * the pace, not the 2 kHz poll (at most two packets a millisecond, ~84 KB/s of a frame's bytes). usb_sx_hold keeps
+ * sx_busy over a frame's whole length: notes never cut into it. The interrupts off around a send: the poll uses the
+ * same SIE index */
+static __attribute__((unused)) void usb_sx_pump(void)
+{
+    uint32_t f;
+    if (!usb.config || so_r == so_w)
+        return;
+    f = irq_save();
+    ep1_tx_(1);
+    irq_restore(f);
+}
+static __attribute__((unused)) int usb_sx_put(uint32_t pkt)   /* one USB-MIDI packet queued, pumping while the queue
+                                                              * is full: 0, or -1 (no host, or 200 ms without room) */
+{
+    uint32_t t0 = 0;
+    while (so_w - so_r >= SXQ) {
+        if (!t0)
+            t0 = ota_now_ms() | 1u;
+        if (!*(volatile uint8_t *)&usb.config || ota_now_ms() - t0 > 200u)
+            return -1;
+        usb_sx_pump();
+        ota_idle();
+    }
+    sx_out_q[so_w % SXQ] = pkt;
+    RING_PUBLISH();
+    so_w++;
+    return 0;
+}
+static __attribute__((unused)) void usb_sx_hold(int on) { sx_busy = (uint8_t)(on != 0); }
+#endif
+
 #if FELUCCA_CDC
 static void ep3_rx(void)                                /* leaves the packet (NAK) while the ring is full */
 {
