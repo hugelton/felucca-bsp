@@ -347,10 +347,11 @@ static int uh_hub_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m)
  * streaming interface (or, with FELUCCA_USB_HOST_MSC, a bulk-only mass-storage one) select it (uh.found = its
  * address, for device uh.slot). UH_DEV_MIDI, UH_DEV_MSC, or UH_DEV_NONE (0: including a hub below depth 0 and a
  * device that fails). */
+#define UH_ADDR_TRIES 3u                                /* SET_ADDRESS tried again after a reset, at most */
 static int uh_probe(uint8_t depth, uh_midi_t *m)
 {
     uint8_t d8[8], mps, cls, addr = uh.next_addr++;
-    uint32_t total;
+    uint32_t total, t;
     int r;
     r = uh_ctl(0, 0x80, 6, 0x0100, 0, 8, d8, 8);        /* GET_DESCRIPTOR(device), first 8 bytes */
     if (r < 8)
@@ -358,8 +359,18 @@ static int uh_probe(uint8_t depth, uh_midi_t *m)
     uh.answered = 1;                                    /* (the root's device, or a hub port's: uh_connect, uh_hub_port_probe) */
     mps = d8[7] == 16u || d8[7] == 32u || d8[7] == 64u ? d8[7] : 8u;
     cls = d8[4];
-    if (uh_ctl(0, 0x00, 5, addr, 0, 0, 0, mps) < 0)     /* SET_ADDRESS */
-        return 0;
+    /* SET_ADDRESS, again after a bus reset if it goes unanswered (a root device; a hub's device: after a wait), as
+     * Windows and Linux reset before it: an OXI ONE answers the first descriptor, then not SET_ADDRESS until reset */
+    for (t = 0; (r = uh_ctl(0, 0x00, 5, addr, 0, 0, 0, mps)) < 0; t++) {
+        if (t == UH_ADDR_TRIES)
+            return 0;
+        if (depth == 0u) {
+            sie_wr(S_POWER, 0x08u);                     /* bus reset */
+            uh_wait(50);
+            sie_wr(S_POWER, 0);
+        }
+        uh_wait(40u << t);                              /* (the OXI: 40 ms after its reset) */
+    }
     uh_wait(10);                                        /* the device settles to its new address */
     r = uh_ctl(addr, 0x80, 6, 0x0200, 0, 9, uh_cfg, mps);
     if (r < 9)
