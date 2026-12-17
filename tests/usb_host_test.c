@@ -120,6 +120,8 @@ static uint32_t USB_CON0, line_state;
 static uint8_t bus_dead;                /* nothing answers (cable pulled) */
 static uint8_t ep0_timeout;             /* SETUP stays busy until the driver's deadline */
 static uint32_t slow_until;              /* nothing answers before this many root resets (a device slow after a reset) */
+static uint32_t addr_until;              /* SET_ADDRESS unanswered before this many root resets (an OXI ONE) */
+static uint32_t frames_after;            /* no frames go out until root resets pass this (the FM-1's first reset) */
 static uint32_t slow_port, slow_port_until;   /* the device on hub port slow_port answers nothing before this many port resets */
 static uint8_t devctl_ls;               /* the device is low speed */
 static uint32_t ctl_requests, setup_requests, rx_toggle_clears;
@@ -496,7 +498,8 @@ static void mock_write(uint32_t r, uint32_t v)
             memcpy(s, ep_radr[0], 8);
             if (ep0_timeout)
                 regs[0][17] = 2;
-            else if (bus_dead || !d || root_resets < slow_until || !answer_slow_port(d) || !answer(d, s))
+            else if (bus_dead || !d || root_resets < slow_until || (s[1] == 5u && root_resets < addr_until) ||
+                     !answer_slow_port(d) || !answer(d, s))
                 regs[0][17] = 0x10;                     /* no answer */
             else
                 regs[0][17] = 0;
@@ -570,6 +573,10 @@ static uint32_t mock_dt(void)
 #endif
     if (r == 15)
         return devctl_ls ? 0x20u : 0x40u;
+    if (r == 12 || r == 13) {                           /* FRAME1, FRAME2: on by one a read once frames go out */
+        static uint32_t frame_n;
+        return root_resets > frames_after && r == 12 ? (uint8_t)++frame_n : 0u;
+    }
     return r < 16 ? common[r] : regs[index_reg][r];
 }
 static void mock_enable(uint32_t eps) { (void)eps; }
@@ -927,7 +934,7 @@ static void connect(int which)
     devices_init();
     root = which;
     bus_dead = devctl_ls = ep0_timeout = 0;
-    slow_until = 0;
+    slow_until = addr_until = frames_after = 0;
     memset(common, 0, sizeof common);
     memset(regs, 0, sizeof regs);
     dflt = 0;
@@ -1276,6 +1283,30 @@ static void test_slow_device(void)
     usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
     slow_until = 0;
     printf("USB host: a device answering after the third root reset (400 ms): found: OK\n");
+}
+
+/* an OXI ONE: its device descriptor answered, then not SET_ADDRESS until a reset: reset, asked again, found */
+static void test_addr_after_reset(void)
+{
+    connect(KBD);
+    addr_until = 2;
+    host_on();
+    int e = enumerate();
+    assert(e && uh.msg == UH_MSG_MIDI && root_resets == 2 && dev[KBD].addr == 1);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    printf("USB host: a device answering SET_ADDRESS only after a reset: reset, found: OK\n");
+}
+
+/* no frames after the first root reset (seen on the FM-1, flutter's tests): nothing asked, reset again, found */
+static void test_no_frames(void)
+{
+    connect(KBD);
+    frames_after = 1;
+    host_on();
+    int e = enumerate();
+    assert(e && uh.msg == UH_MSG_MIDI && root_resets == 2);   /* (asked after the first, it would answer there) */
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    printf("USB host: no frames after the first reset: reset again before asking, found: OK\n");
 }
 
 static void test_failed_probe(void)
@@ -1866,6 +1897,8 @@ int main(void)
     test_idle_hub(1);
     test_failed_probe();
     test_slow_device();
+    test_addr_after_reset();
+    test_no_frames();
     test_hub_synth_unplug();
     test_host_output(0);
     test_host_output(1);

@@ -679,6 +679,17 @@ static void uh_host_up(void)
     uh.hub_addr = 0;
 }
 
+/* Frames sent in 3 ms (3: SOFs go out). On the FM-1 none went out after a session's first root reset, and a device
+ * with no SOF for 3 ms suspends: it answers its first request, then not the next (an OXI ONE's SET_ADDRESS). From
+ * flutter's tests (substatica/flutter-fm1, MPL-2.0 changes to this file). */
+static uint32_t uh_frames(void)
+{
+    uint32_t f0 = sie_rd(S_FRAME1) | (sie_rd(S_FRAME2) & 7u) << 8, f1;
+    uh_wait(3);
+    f1 = sie_rd(S_FRAME1) | (sie_rd(S_FRAME2) & 7u) << 8;
+    return (f1 - f0) & 0x7FFu;
+}
+
 /* a device is on the line: reset the bus and find the MIDI endpoint */
 static void uh_connect(void)
 {
@@ -703,6 +714,8 @@ static void uh_connect(void)
         uh_wait(100u << t);
         uh.next_addr = UH_FIRST_ADDR;
         uh.answered = 0;
+        if (!uh_frames() && t + 1u < UH_ROOT_TRIES)
+            continue;                                   /* no frames going out: the device asleep, reset again */
         if ((ok = uh_probe(0, &m)) || uh.answered)
             break;
     }
