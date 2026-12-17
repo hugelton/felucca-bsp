@@ -2568,8 +2568,8 @@ static __attribute__((unused)) void usb_sx_pump(void)   /* the main loop's: EP1'
     ep1_tx_(1);
     irq_restore(f);
 }
-static __attribute__((unused)) int usb_sx_put(uint32_t pkt)   /* one USB-MIDI packet queued, pumping while the queue
-                                                              * is full: 0, or -1 (no host, or 200 ms without room) */
+static __attribute__((noinline, unused)) int usb_sx_wait(void)   /* the queue full: pumping until it has room: 0,
+                                                              * or -1 (no host, or 200 ms without room) */
 {
     const uint32_t t0 = ota_now_ms();
     while (so_w - so_r >= SXQ) {
@@ -2578,6 +2578,13 @@ static __attribute__((unused)) int usb_sx_put(uint32_t pkt)   /* one USB-MIDI pa
         usb_sx_pump();
         ota_idle();
     }
+    return 0;
+}
+static inline __attribute__((unused)) int usb_sx_put(uint32_t pkt)   /* one USB-MIDI packet queued: 0, or -1 (as
+                                                              * usb_sx_wait) */
+{
+    if (so_w - so_r >= SXQ && usb_sx_wait())
+        return -1;
     sx_out_q[so_w % SXQ] = pkt;
     RING_PUBLISH();
     so_w++;
