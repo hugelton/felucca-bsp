@@ -2544,15 +2544,25 @@ static __attribute__((unused)) void usb_mirror_pump(void)
 #endif
 
 #if FELUCCA_OTA
-/* a long run of SysEx frames from the main loop (fm1-base files.c's streamed read): each packet queued as
- * ota_wire_send queues them, and EP1's next packet sent as soon as the last has gone (usb_sx_pump), so the host sets
- * the pace, not the 2 kHz poll (at most two packets a millisecond, ~84 KB/s of a frame's bytes). usb_sx_hold keeps
- * sx_busy over a frame's whole length: notes never cut into it. The interrupts off around a send: the poll uses the
- * same SIE index */
-static __attribute__((unused)) void usb_sx_pump(void)
+/* a long run of SysEx frames from the main loop (fm1-base files.c's streamed read), sent at the host's pace: while
+ * usb_sx_stream is on, EP1's next packet goes from every tick (usb_sx_tick: the firmware's 10 kHz TIMER5), and from
+ * the main loop as each packet's worth is queued (usb_sx_pump, the interrupts off), not only at the 2 kHz poll (16
+ * events a packet: ~96 KB/s of a frame's bytes). usb_sx_put queues a packet as ota_wire_send does; usb_sx_hold keeps
+ * sx_busy over a frame's whole length, so notes never cut into it */
+static volatile uint8_t usb_sx_fast;
+static __attribute__((unused)) void usb_sx_stream(int on) { usb_sx_fast = (uint8_t)(on != 0); }
+static __attribute__((unused)) void usb_sx_tick(void)   /* the timer's interrupt (in the render too: while a stream
+                                                        * runs nothing else touches the SIE but the pump, which holds
+                                                        * the interrupts off) */
+{
+    if (usb_sx_fast && usb.up && usb.config && so_r != so_w)
+        ep1_tx_(1);
+}
+static __attribute__((unused)) void usb_sx_pump(void)   /* the main loop's: EP1's next packet now if the last has
+                                                        * gone (as the mirror's pump), with the interrupts off */
 {
     uint32_t f;
-    if (!usb.config || so_r == so_w)
+    if (!usb_sx_fast || !usb.up || !usb.config || so_r == so_w)
         return;
     f = irq_save();
     ep1_tx_(1);
@@ -2561,10 +2571,8 @@ static __attribute__((unused)) void usb_sx_pump(void)
 static __attribute__((unused)) int usb_sx_put(uint32_t pkt)   /* one USB-MIDI packet queued, pumping while the queue
                                                               * is full: 0, or -1 (no host, or 200 ms without room) */
 {
-    uint32_t t0 = 0;
+    const uint32_t t0 = ota_now_ms();
     while (so_w - so_r >= SXQ) {
-        if (!t0)
-            t0 = ota_now_ms() | 1u;
         if (!*(volatile uint8_t *)&usb.config || ota_now_ms() - t0 > 200u)
             return -1;
         usb_sx_pump();
@@ -2573,6 +2581,8 @@ static __attribute__((unused)) int usb_sx_put(uint32_t pkt)   /* one USB-MIDI pa
     sx_out_q[so_w % SXQ] = pkt;
     RING_PUBLISH();
     so_w++;
+    if (!(so_w & 7u))                                   /* (half a packet's worth more: sent now if EP1 is free) */
+        usb_sx_pump();
     return 0;
 }
 static __attribute__((unused)) void usb_sx_hold(int on) { sx_busy = (uint8_t)(on != 0); }
