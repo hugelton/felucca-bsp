@@ -70,6 +70,8 @@ static void fm1_delay_ms(uint32_t ms) { (void)ms; }
 #define FELUCCA_USB_HOST 0
 #define FELUCCA_MIDI_RT 1
 #define HALF_FRAMES 128u
+static uint32_t irq_save(void) { return 0; }           /* (the firmware's fm1_flash_access.h: nothing to hold off here) */
+static void irq_restore(uint32_t f) { (void)f; }
 static volatile uint32_t render_peak;
 static volatile uint8_t render_busy;
 #define RING_PUBLISH() ((void)0)
