@@ -156,6 +156,8 @@ the CPU alone, but it is slow: about 1,080 cycles for each sample it puts out.
 | ODAT_ADR, ODAT_LEN | 0x14318, 0x1431C | output address and frames |
 | FLTB_ADR | 0x14320 | the history: **24 int16 a channel**, at an even address |
 
+`chip/fm1_src.h` does the following (start, done, end).
+
 To run it: CON0 = 0; FLTB_ADR; CON0 = the phase, the place and the channels; the other registers; then CON0 with bit 6, then with
 bits 6 and 3. Wait for bit 7. Its interrupt is 58; we left it off.
 
