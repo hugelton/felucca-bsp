@@ -159,6 +159,10 @@ the CPU alone, but it is slow: about 1,080 cycles for each sample it puts out.
 To run it: CON0 = 0; FLTB_ADR; CON0 = the phase, the place and the channels; the other registers; then CON0 with bit 6, then with
 bits 6 and 3. Wait for bit 7. Its interrupt is 58; we left it off.
 
+**Wait for bit 7 before you write CON0 = 0 for the next run.** Writing 0 does not stop a run that is still going: it then
+writes far past the end of its history and corrupts other memory. (Reported by another FM-1 firmware's author; we have not
+tried it.)
+
 - **History**: 8 channels write 192 int16. JieLi's `src_fltb_t` has room for 48, enough for 2 channels.
 - **Steps** count in int16. Interleaved data have `1 << 16 | channels`. One channel with a sample step of 2 reads one side of
   a stereo buffer.
