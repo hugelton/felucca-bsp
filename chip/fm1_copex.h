@@ -2,7 +2,8 @@
  * Copyright (C) 2026 Charles Vestal */
 /* copex: the AC79 CPU's maths instruction (sine and cosine, exp, ln, square root), written from the AC79 SDK's
  * math_fast_function (cpu.a, Apache-2.0). Measured on an FM-1 (2026-12-22): about 16 cycles each; interrupts and both
- * cores can use it at once. fm1_cx_exp is right from -20 to 20 and wrong at -40 and 80: reduce the range first. */
+ * cores can use it at once. fm1_cx_exp is right from -32 to 32, fm1_cx_ln from about 2^-65
+ * to 2^63, and both wrong past it: reduce the range first (docs/ACCEL.md). */
 #pragma once
 #include <stdint.h>
 typedef union {

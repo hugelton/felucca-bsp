@@ -60,6 +60,7 @@ when they have been checked on a real unit.
 | `docs/BOARD_IO.md` | Panel API, pixel byte order and lifetime; audio sample/rate guarantees, buffer validation, stop/restart and underrun behavior |
 | `docs/EXPERIMENTAL.md` | Second core, expanded flash, USB host, clock: what is established and what is not |
 | `docs/FLASH.md` | Application write regions, flash API, interrupt preservation, CPU1 coordination and verification |
+| `docs/ACCEL.md`, `chip/fm1_copex.h` | The AC79's calculating hardware: the `copex` maths instruction, the FFT, vector, EQ and resampler engines; how to drive them, their cost, when they pay |
 | `docs/CPU.md` | What the CPU has been seen to do: 64-bit multiplies among 16-bit loads leave a register a bit off; keep them out of line |
 | `tools/` | Package builder (`fm1pkg.py`), USB-MIDI installer (`fm1_install.py`), `fm1_rescue` and `get_sdk.sh` (JieLi's SDK, fetched and checked by hash) |
 | `examples/hwtest/` | Test firmware for a real FM-1: screen, knob, buttons, LEDs, USB serial. `hwtest.bin` is the safe image; `hwtest-exp.bin` adds the experimental parts |
