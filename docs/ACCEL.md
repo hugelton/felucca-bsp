@@ -4,8 +4,8 @@ Besides the FPU, the AC79 (AC791N, WL82) has an instruction for sine, exp, log a
 that work beside the CPU: FFT, vectors, an EQ and a resampler. This page says how to drive them, what they cost and
 when they pay.
 
-All but the resampler were run and timed on an FM-1 (2026-12-22, 360 MHz, code and data in SRAM). The resampler's part is
-read from JieLi's driver and has not been run. The registers come from JieLi's AC79 SDK (Apache-2.0): `WL82.h`, `csfr.h`,
+All of it was run and timed on an FM-1 (2026-12-22 and 23, 360 MHz, code and data in SRAM). The registers come from
+JieLi's AC79 SDK (Apache-2.0): `WL82.h`, `csfr.h`, `src.h`,
 `jl_fft.c`, `fftvec_math_drv.h`, and `cpu.a`'s `math_fast_function`, `eq.c`, `eq_design.c` and `src.c`.
 
 | | Data | Runs beside the CPU | Pays for |
@@ -14,7 +14,7 @@ read from JieLi's driver and has not been run. The registers come from JieLi's A
 | FFT | int32 | yes | spectra, sounds of few partials, long convolutions |
 | Vectors | int32 | yes | mixing buses that are already integers |
 | EQ | float | yes | filters in a row whose settings hold for a block |
-| Resampler | int16 | yes | changing a stream's rate (not tried) |
+| Resampler | int16 | yes | a clean change of a stream's rate |
 
 A block below is 256 frames at 44.1 kHz: about 2,090,000 cycles on each core.
 
@@ -141,25 +141,58 @@ Biquads in a row, on a mono float stream. We ran 1 to 20 of them; the output mat
   about 480 a section.
 - Its settings hold for a whole run, so it does not suit a filter that moves within a block.
 
-## The resampler (not run)
+## The resampler
 
-From JieLi's `src.c`; none of this has been tried on an FM-1, and we have no cycles for it. int16 samples, 1 to 8 channels.
+A 24-point filter over int16 samples, 1 to 8 channels, for any ratio of two 16-bit numbers. Its sound is good and it leaves
+the CPU alone, but it is slow: about 1,080 cycles for each sample it puts out.
 
 | Register | Address | |
 | --- | --- | --- |
-| CON0 | 0x14300 | bits 0-2 channels - 1; bit 3 start; bit 6 clears done; bit 7 done; bits 8-24 the phase; bits 26-30 the filter buffer's offset |
+| CON0 | 0x14300 | bits 0-2 channels - 1; bit 3 start; bit 6 clears done; bit 7 done; bits 8-24 the phase; bits 26-30 the place in the history |
 | CON1 | 0x14304 | output rate << 16 \| input rate |
 | CON2 | 0x14308 | input steps: from channel to channel << 16 \| from sample to sample |
 | CON3 | 0x1430C | output steps, the same way |
 | IDAT_ADR, IDAT_LEN | 0x14310, 0x14314 | input address and frames |
 | ODAT_ADR, ODAT_LEN | 0x14318, 0x1431C | output address and frames |
-| FLTB_ADR | 0x14320 | the filter's history: 48 int16 values, at an even address |
+| FLTB_ADR | 0x14320 | the history: **24 int16 a channel**, at an even address |
 
-- For interleaved data the driver sets both steps to `1 << 16 | channels`.
-- After a run the two LEN registers hold the frames left over. The driver saves the phase and the offset from CON0 and puts them
-  back before the next run, so a stream continues across blocks and several streams can take turns.
-- Its interrupt is 58.
-- The rates are set for a run. A pitch that moves within a block needs the block cut into runs.
+To run it: CON0 = 0; FLTB_ADR; CON0 = the phase, the place and the channels; the other registers; then CON0 with bit 6, then with
+bits 6 and 3. Wait for bit 7. Its interrupt is 58; we left it off.
+
+- **History**: 8 channels write 192 int16. JieLi's `src_fltb_t` has room for 48, enough for 2 channels.
+- **Steps** count in int16. Interleaved data have `1 << 16 | channels`. One channel with a sample step of 2 reads one side of
+  a stereo buffer.
+- **Streams**: when it is done, IDAT_LEN and ODAT_LEN hold the frames left over, and CON0 the phase and the place. Keep those
+  two and the history, and put them back for the next run: six runs of 128 gave exactly what one of 768 did. So several
+  streams can take turns. Start a new stream with all three at 0.
+- **Rates** are only a ratio: 320 and 441 do for 32000 and 44100. The phase counts up to the output rate, so keep that one
+  and change the input rate to move the pitch. A glide in steps of 32 samples followed the ideal one within 0.2 %.
+- **Delay**: about 12 input samples.
+
+| Output, 44.1 kHz | Cycles a sample a channel | Of a block's time |
+| --- | --- | --- |
+| 1 channel | 1,080 | 13 % |
+| 2 channels | 875 | 21 % |
+| 4 channels | 770 | 38 % |
+| 8 channels | 718 | 70 % |
+
+The time goes with the output: with 5.5 to 48 kHz in and 44.1 out, a sample cost the same within 5 %. The CPU spends about 150
+cycles to start it, and a loop over SRAM ran as fast beside it.
+
+A sine through it, f as a part of the input rate:
+
+| | f = 0.01 to 0.2 | 0.3 | 0.4 | 0.45 |
+| --- | --- | --- | --- | --- |
+| Level | 0 dB | -0.05 dB | -0.1 dB | -0.25 dB |
+| Everything else, 32 to 44.1 kHz | -60 dB | -52 dB | -47 dB | -44 dB |
+
+- **It does not filter for a lower rate**: from 44.1 to 22.05 kHz, a tone above 11 kHz came through at full level as an
+  alias. Low-pass the input first.
+- **Full scale**: a peak past the int16 range is held at its limit; it does not wrap.
+
+On the CPU, linear interpolation of int16 took 23 cycles a sample and a 4-point curve 62. So the resampler saves at
+most some 60 cycles a sample, for 7 mono streams at 44.1 kHz a block, and less if its int16 then has to become float (14).
+It suits one or two streams that need a clean change of rate, such as USB or Bluetooth audio, more than the voices of a sampler.
 
 ## Beside the CPU
 
