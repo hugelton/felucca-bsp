@@ -21,6 +21,8 @@ static struct {
     uint32_t last;                  /* the time the model was last advanced */
     uint8_t busy, suspended, wel, erased, sus_pending;
     uint32_t sus_at;                /* when a requested suspend takes effect */
+    uint32_t lag, lag_set;                 /* status reads after a resume that still show WIP 0 */
+    uint32_t sus_bit;               /* the SR2 bit that shows SUS (0x04: SUS2's bit in the model by default, or 0x80) */
     uint32_t suspends, resumes, resumes_idle, erases, invals, progs;
     uint32_t prog_n;                /* the last page program's bytes */
 } nor;
@@ -59,12 +61,16 @@ static void tick(uint32_t us) { nor.now += us * 24u; nor_advance(); }
 static uint32_t sr1(void)
 {
     tick(1);
+    if (nor.lag) {
+        nor.lag--;
+        return (uint32_t)nor.wel << 1;
+    }
     return (uint32_t)((nor.busy && !nor.suspended) || nor.sus_pending) | (uint32_t)nor.wel << 1;
 }
 static uint32_t sr2(void)
 {
     tick(1);
-    return nor.suspended && nor.mode != M_NO_SUS_BIT ? 0x04u : 0u;
+    return nor.suspended && nor.mode != M_NO_SUS_BIT ? (nor.sus_bit ? nor.sus_bit : 0x04u) : 0u;
 }
 static void erase_cmd(uint32_t off)
 {
@@ -99,6 +105,7 @@ static void nor_cmd(uint32_t c)
         if (nor.suspended) {
             nor.suspended = 0;
             nor.resumes++;
+            nor.lag = nor.lag_set;
         } else if (nor.mode != M_LATE_STICKY) {
             nor.sus_pending = 0;                /* (a suspend not taken yet: cancelled) */
             nor.resumes_idle++;
@@ -150,6 +157,7 @@ static int run(int mode, uint32_t erase_us, uint32_t slice_us)
     job.quiet_n = 8;
     return fls_erase(0x97000u, &job);
 }
+static void fresh(void) { memset(&nor, 0, sizeof nor); nor.mode = M_NORMAL; nor.erase_need = 8000u * 24u; memset(&job, 0, sizeof job); job.slice_us = FLS_SLICE_US; job.quiet = quiet; job.quiet_n = 8; }
 static int quiet_kept(void) { return quiet[0] == 0x1234 && quiet[7] == 0x1234; }
 static int silenced(void) { return quiet[0] == 0 && quiet[7] == 0; }
 
@@ -200,6 +208,36 @@ int main(void)
     rc = run(M_NORMAL, FLS_SLICE_US + 10u, FLS_SLICE_US);
     CHECK(rc == 0 && nor.erased && !nor.suspended && !job.held && quiet_kept() && job.windows == 2u, "ends at the suspend: rc %d windows %u susp %u took %u", rc, job.windows, nor.suspends, job.took_us);
     CHECK(nor.resumes_idle == 1u && job.nosus == 1u, "ends at the suspend: %u idle resumes, nosus %u", nor.resumes_idle, job.nosus);
+
+    /* a part a reset left suspended (3 ms of an 8 ms erase done): without the boot's resume an erase command is ignored and
+     * the sector reads dirty with WIP 0 (the erase "done"); the boot's resume finishes it; a part not suspended is sent nothing */
+    fresh();
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_erase(0x97000u, &job);
+    CHECK(rc == 0 && !nor.erased && job.windows == 1u && !job.held, "left suspended, no boot resume: rc %d erased %d windows %u", rc, nor.erased, job.windows);
+    fresh();
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_boot_resume();
+    CHECK(rc == 0 && nor.erased && !nor.busy && !nor.suspended && nor.resumes == 1u, "boot resume: rc %d erased %d resumes %u", rc, nor.erased, nor.resumes);
+    nor.erased = 0;
+    memset(&job, 0, sizeof job); job.slice_us = FLS_SLICE_US; job.quiet = quiet; job.quiet_n = 8;
+    rc = fls_erase(0x97000u, &job);
+    CHECK(rc == 0 && nor.erased && job.windows > 1u, "erase after the boot resume: rc %d erased %d windows %u", rc, nor.erased, job.windows);
+    fresh();
+    nor.busy = 0; nor.suspended = 0;
+    rc = fls_boot_resume();
+    CHECK(rc == 0 && nor.resumes == 0u && nor.resumes_idle == 0u, "boot resume on an idle part: rc %d, %u+%u resumes", rc, nor.resumes, nor.resumes_idle);
+
+    /* the boot resume with SUS read at 0x80, and with WIP lagging the 7Ah by two status reads (the two thrown away) */
+    fresh(); nor.sus_bit = 0x80u; nor.lag_set = 2u;
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_boot_resume();
+    CHECK(rc == 0 && nor.erased && !nor.busy && nor.resumes == 1u, "boot resume, SUS 0x80, WIP lag: rc %d erased %d busy %d", rc, nor.erased, nor.busy);
+    /* a part that stays busy after the 7Ah: -4 at the bound (the caller, fl_jedec_ram, ends it with fl_reset_busy) */
+    fresh(); nor.mode = M_STUCK;
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_boot_resume();
+    CHECK(rc == -4 && nor.resumes == 1u, "boot resume of a stuck part: rc %d", rc);
 
     /* errors */
     rc = run(M_NO_WEL, 8000, FLS_SLICE_US);
