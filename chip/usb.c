@@ -725,7 +725,9 @@ static struct {
 #define HC_ADJ_MAX 5368709       /* the step's whole correction: +-0.5 %, Q30 */
 _Static_assert((HC_N & (HC_N - 1u)) == 0 && HC_N == 16u, "the history wraps on a power of two; 16 taps (by 4)");
 static struct {
-    int32_t x[UA_CH][2u * HC_N]; /* each channel's last HC_N input frames, written twice (a window never wraps) */
+    float x[2u * HC_N][UA_CH];   /* the last HC_N input frames (24 bits: exact in a float), written twice (a window
+                                  * never wraps); converted once, as they come in, and a frame's channels side by side
+                                  * (uac_hc_sum) */
     uint32_t w;                  /* input frames written */
     uint32_t pos;                /* the next output's place past frame w - 9, Q30 (0 .. HC_ONE) */
     uint32_t step;               /* input frames an output frame advances, Q30 */
@@ -2971,7 +2973,7 @@ static void uac_hc_prime(uint32_t fill)                 /* the stream (re)starts
     uint32_t c, i;
     for (c = 0; c < UA_CH; c++)
         for (i = 0; i < 2u * HC_N; i++)
-            hc.x[c][i] = 0;
+            hc.x[i][c] = 0.0f;
     hc.w = 0;
     hc.pos = 0;
     hc.cok = 0;
@@ -3404,6 +3406,32 @@ static inline void uac_hc_filter(uint32_t pos, uint32_t step)
     }
 }
 
+/* HC_G channels at a time: the filter co over the HC_N frames from x on. The sums run side by side, so none waits for the
+ * multiply-add before it (one sum after the other, each step waited for its own last result, and every sample was
+ * converted to a float again for each of its 16 taps) */
+#define HC_G (UA_CH >= 4u ? 4u : UA_CH)
+_Static_assert(UA_CH % HC_G == 0, "whole groups of channels");
+static inline void uac_hc_sum(float *acc, const float *x, const float *co)
+{
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint32_t j;
+    for (j = HC_N; j; j--, x += UA_CH) {
+        float q = *co++;
+        a0 += q * x[0];
+        if (HC_G > 1u)
+            a1 += q * x[1];
+        if (HC_G > 2u) {
+            a2 += q * x[2];
+            a3 += q * x[3];
+        }
+    }
+    acc[0] = a0;
+    if (HC_G > 1u)
+        acc[1] = a1;
+    if (HC_G > 2u)
+        acc[2] = a2, acc[3] = a3;
+}
+
 /* the I2S's frames (n, UA_CH samples each) to the host's clock: each input frame enters the history, then the
  * output frames (0, 1 or 2) whose place falls before the next: the filter at their place over the last HC_N */
 static __attribute__((noinline)) void uac_tap_hc(const int32_t *out, uint32_t n)
@@ -3421,7 +3449,7 @@ static __attribute__((noinline)) void uac_tap_hc(const int32_t *out, uint32_t n)
         for (c = 0; c < UA_CH; c++) {
             int32_t v = out ? out[UA_CH * i + c] : 0;
             v = v > 8388607 ? 8388607 : v < -8388608 ? -8388608 : v;   /* 24 bits: exact in a float */
-            hc.x[c][s] = hc.x[c][s + HC_N] = v;
+            hc.x[s][c] = hc.x[s + HC_N][c] = (float)v;
         }
         h++;
         s = h & (HC_N - 1u);                            /* the window: frames h - HC_N .. h - 1 */
@@ -3429,14 +3457,12 @@ static __attribute__((noinline)) void uac_tap_hc(const int32_t *out, uint32_t n)
             const float *co = hc.co;
             ua_smp_t *d = &ua_ring[((w + k++) & (UA_N - 1u)) * UA_CH];
             uac_hc_filter(pos, step);
-            for (c = 0; c < UA_CH; c++) {
-                const int32_t *x = &hc.x[c][s];
-                const float *q = co;
-                float acc = 0.0f;
-                uint32_t j;
-                for (j = 0; j < HC_N; j += 4u, x += 4, q += 4)    /* (by four: the loads and sums in registers) */
-                    acc += q[0] * (float)x[0] + q[1] * (float)x[1] + q[2] * (float)x[2] + q[3] * (float)x[3];
-                d[c] = (ua_smp_t)UA_SMP((int32_t)(acc + (acc < 0.0f ? -0.5f : 0.5f)));   /* (rounded) */
+            for (c = 0; c < UA_CH; c += HC_G) {
+                float acc[HC_G];
+                uint32_t g;
+                uac_hc_sum(acc, &hc.x[s][c], co);
+                for (g = 0; g < HC_G; g++)
+                    d[c + g] = (ua_smp_t)UA_SMP((int32_t)(acc[g] + (acc[g] < 0.0f ? -0.5f : 0.5f)));   /* (rounded) */
             }
 #if FELUCCA_UAC_TONE
             {   /* bench: the triangles at the host's clock (not resampled), one per output frame */
