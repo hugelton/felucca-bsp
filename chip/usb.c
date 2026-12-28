@@ -49,6 +49,9 @@
  * firmware's own stems, say); 2 keeps the stereo master and today's descriptors. FELUCCA_UAC_24=1 adds 24-bit: alt
  * setting 2 of the input stream (alt 1 stays 16-bit), the host picks either. uac_capturing says whether the host takes
  * the input this render (the caller skips its stems otherwise). Neither changes anything when left at its default.
+ * FELUCCA_UAC_2CH=1 (with FELUCCA_UAC_CH 4..10, without FELUCCA_UAC_CAPTURE) lets the firmware present the input as the
+ * plain stereo one instead, the master at 44.1 or 48 kHz as the host asks: usb_uac_stereo(1), the main loop or before
+ * usb_start (for the hosts that take no other: phones). Off (the default), nothing changes.
  * FELUCCA_UAC_HOST_CLOCK=1 puts the input on the computer's clock: uac_tap resamples the I2S's frames to the USB
  * frames' 44.1 kHz (a 16-tap fractional-delay filter, uac_hc_fir.h), its ratio steered by the ring's fill, and every
  * packet is the plain 44.1 pattern; the endpoint is synchronous. Off (the default), nothing changes (below).
@@ -227,6 +230,16 @@
 #else
 #define UA_MC 0
 #endif
+#ifndef FELUCCA_UAC_2CH
+#define FELUCCA_UAC_2CH 0
+#endif
+#if FELUCCA_UAC_2CH
+#if !UA_MC || FELUCCA_CDC || FELUCCA_NCM || FELUCCA_UAC_SPLIT
+#error "FELUCCA_UAC_2CH: with FELUCCA_UAC_CH 4..10 (FELUCCA_UAC_CAPTURE 0), without FELUCCA_CDC, FELUCCA_NCM and FELUCCA_UAC_SPLIT"
+#endif
+#undef FELUCCA_UAC_48K
+#define FELUCCA_UAC_48K 1        /* (the stereo input's: uac_rate_set) */
+#endif
 #if UA_MC && (FELUCCA_UAC_24 || FELUCCA_UAC_HOST_CLOCK)
 #error "FELUCCA_UAC_24 and FELUCCA_UAC_HOST_CLOCK with more than 2 channels: FELUCCA_UAC_CAPTURE 1"
 #endif
@@ -380,8 +393,13 @@ static struct {
 #define UA_DEEP48 (UA_DEEP ? UA_REND48 : 0u)
 #define UA_PRIME48 (113u + UA_DEEP48)
 #define UA_HI48 (139u + UA_DEEP48)
-#define UA_MAXF 49u              /* frames in the largest packet: 48 + 1 */
-_Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a render and a packet (48 kHz)");
+#define UA_MAXF48 49u            /* frames in the largest packet: 48 + 1 */
+#if UA_MC
+#define UA_MAXF 46u              /* (all the channels: 44.1 kHz) */
+#else
+#define UA_MAXF UA_MAXF48
+#endif
+_Static_assert(UA_HI48 + UA_REND48 + UA_MAXF48 < UA_N, "the ring holds the band, a render and a packet (48 kHz)");
 #else
 #define UA_MAXF 46u              /* frames in the largest packet */
 #endif
@@ -441,6 +459,15 @@ _Static_assert(UA_HI48 + UA_REND48 + UA_MAXF < UA_N, "the ring holds the band, a
 #define UA_N ((UA_HI + HALF_FRAMES + UA_MAXF) / HALF_FRAMES * HALF_FRAMES + HALF_FRAMES)
 #endif
 #define UA_WRAP (0x80000000u / UA_N * UA_N)
+#if FELUCCA_UAC_2CH
+_Static_assert(UA_HI48 + UA_REND48 + UA_MAXF48 < UA_N, "the ring holds the band, a render and a packet (stereo, 48 kHz)");
+/* the input presented as the plain stereo one (usb_uac_stereo): the master alone goes out, at either rate. The ring is
+ * the same, its other channels unused */
+static volatile uint8_t uac_two;
+#define UA_NOUT (uac_two ? 2u : UAC_NCH)
+#else
+#define UA_NOUT UAC_NCH
+#endif
 #define UAC_NCH FELUCCA_UAC_CH
 #define UAC_MAXP (UA_MAXF * 2u * UAC_NCH)
 #define UAC_MAXP16 UAC_MAXP
@@ -456,6 +483,7 @@ static inline uint32_t ua_fill(uint32_t w, uint32_t r) { return w >= r ? w - r :
 typedef int16_t ua_smp_t;
 #else
 #if UA_IN_PLAIN
+#define UA_NOUT UAC_NCH
 #define UAC_NCH 2u
 #define UAC_MAXP (UA_MAXF * 4u)
 _Static_assert(UA_HI + HALF_FRAMES + UA_MAXF < UA_N, "the ring holds the band, a render and a packet");
@@ -494,6 +522,7 @@ static ua_smp_t ua_ring_s[UA_N * UA_CH] FELUCCA_UAC_RING_ATTR __attribute__((ali
 #define ua_mem ua_ring_s
 #define UA_HAVE(p) 1
 #endif
+#define UA_NOUT UA_CH
 #define UA_RING() ua_smp_t *const ua_ring = (ua_smp_t *)ua_mem
 static volatile uint32_t ua_w, ua_r;
 static uint32_t ep4tx[(UAC_MAXP + 3u) / 4u] __attribute__((aligned(4)));
@@ -637,7 +666,19 @@ static void uac_mem(void *p)
 #endif
 }
 #endif
-#if FELUCCA_UAC_48K
+#if FELUCCA_UAC_2CH
+/* the resampler of the stereo input (uac_tap48): in single precision, which the FPU multiplies and adds without the
+ * 64-bit products of the code below */
+#define UAC_FIR_T float
+#define UAC_FIR_C(q30) ((float)(q30) * (1.0f / 1073741824.0f))
+#include "uac_fir.h"
+#define RS_H 32u                 /* the last 32 frames, written twice so a window of UAC_FIR_N never wraps */
+_Static_assert(RS_H >= UAC_FIR_N && (RS_H & (RS_H - 1u)) == 0, "the history holds a window");
+static struct {
+    float x[2u * RS_H][2];       /* L R */
+    uint32_t w, ph;              /* input frames written; the next output's phase, 0..159 */
+} ua_rs;
+#elif FELUCCA_UAC_48K
 #include "uac_fir.h"
 /* the resampler's input history: the last 32 frames, written twice so a window of UAC_FIR_N never wraps */
 #define RS_H 32u
@@ -649,7 +690,7 @@ static struct {
 #if FELUCCA_UAC_TONE
     uint32_t tone;
 #endif
-} rs;
+} ua_rs;
 #endif
 #if FELUCCA_UAC_HOST_CLOCK
 /* The input on the computer's clock (FELUCCA_UAC_HOST_CLOCK). The ring holds frames at the host's 44.1 kHz, so
@@ -890,12 +931,18 @@ static uint32_t midi_out_room(void)                  /* free slots in the out ri
 
 #define D_CFG(len, nif) 9, 2, (len) & 0xFF, (len) >> 8, (nif), 1, 0, 0x80, 50
 #define D_IAD(first, n, cls, sub, proto) 8, 0x0B, (first), (n), (cls), (sub), (proto), 0
+/* what the descriptors say of the input: its channels, its largest packet, 48 kHz, more than the stereo input (redefined
+ * for FELUCCA_UAC_2CH's second set) */
+#define UD_CH UA_CH
+#define UD_MAXP UAC_MAXP16
+#define UD_48K (FELUCCA_UAC_48K && !UA_MC)
+#define UD_MC UA_MC
 /* the input's format, type I: UA_CH channels, sub bytes a sample, bits of them; the rates */
-#if FELUCCA_UAC_48K
-#define D_FMT(sub, bits) 14, 0x24, 2, 1, UA_CH, (sub), (bits), 2, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00,   /* 44100, 48000 */
+#if FELUCCA_UAC_48K && !UA_MC
+#define D_FMT(sub, bits) 14, 0x24, 2, 1, UD_CH, (sub), (bits), 2, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00,   /* 44100, 48000 */
 #define FMT_LEN 14
 #elif FELUCCA_UAC
-#define D_FMT(sub, bits) 11, 0x24, 2, 1, UA_CH, (sub), (bits), 1, UAC_RATE & 0xFF, (UAC_RATE >> 8) & 0xFF, UAC_RATE >> 16,
+#define D_FMT(sub, bits) 11, 0x24, 2, 1, UD_CH, (sub), (bits), 1, UAC_RATE & 0xFF, (UAC_RATE >> 8) & 0xFF, UAC_RATE >> 16,
 #define FMT_LEN 11
 #else
 #define FMT_LEN 0
@@ -977,9 +1024,9 @@ _Static_assert(UA_STR_CH + FELUCCA_UAC_CH <= USB_STR_SERIAL, "the channel names'
 #define FELUCCA_UAC_OUT_NAME "Felucca Out"
 #endif
 #endif
-#define D_IT_LINE 12, 0x24, 2, 1, 0x03, 0x06, 0, UA_CH, UA_CHCFG & 0xFF, UA_CHCFG >> 8, UA_STR_CH, 0,
+#define D_IT_LINE 12, 0x24, 2, 1, 0x03, 0x06, 0, UD_CH, UA_CHCFG & 0xFF, UA_CHCFG >> 8, UA_STR_CH, 0,
 #else
-#define D_IT_LINE 12, 0x24, 2, 1, 0x03, 0x06, 0, UA_CH, UA_CHCFG & 0xFF, UA_CHCFG >> 8, 0, 0,
+#define D_IT_LINE 12, 0x24, 2, 1, 0x03, 0x06, 0, UD_CH, UA_CHCFG & 0xFF, UA_CHCFG >> 8, 0, 0,
 #endif
 #if FELUCCA_UAC
 #if FELUCCA_UAC_OUT
@@ -1044,7 +1091,7 @@ _Static_assert(UA_STR_CH + FELUCCA_UAC_CH <= USB_STR_SERIAL, "the channel names'
     9, 4, (s), 1, 1, 1, 2, 0, 0,                           /* alt 1: the stream */                      \
     7, 0x24, 1, 2, 1, 0x01, 0x00,                          /* AS general: terminal 2, delay 1, PCM */   \
     D_FMT(2, 16)                                           /* type I: UA_CH ch, 16 bit, the rates */    \
-    9, 5, 0x84, UA_EP_ATTR, UAC_MAXP16 & 0xFF, UAC_MAXP16 >> 8, 1, 0, 0,   /* EP4 IN isochronous, 1 ms */ \
+    9, 5, 0x84, UA_EP_ATTR, UD_MAXP & 0xFF, UD_MAXP >> 8, 1, 0, 0,   /* EP4 IN isochronous, 1 ms */ \
     7, 0x25, 1, 0x01, 0, 0, 0,                             /* CS endpoint: sampling frequency control */ \
     D_AS24(s)
 #if FELUCCA_UAC_24
@@ -1122,7 +1169,7 @@ _Static_assert(UA_STR_CH + FELUCCA_UAC_CH <= USB_STR_SERIAL, "the channel names'
     7, 5, 0x03, 2, 64, 0, 0,                               /* EP3 OUT bulk */                           \
     7, 5, 0x83, 2, 64, 0, 0,                               /* EP3 IN bulk */
 #define CDC_LEN 66                                         /* with its IAD */
-#define BCD_LO(cdc) (0x10 * (FELUCCA_UAC + FELUCCA_UAC_48K) + 0x20 * UA_MC + 0x40 * FELUCCA_UAC_OUT + 0x08 * (FELUCCA_UAC_AS_FIRST || FELUCCA_UAC_SPLIT) + \
+#define BCD_LO(cdc) (0x10 * (FELUCCA_UAC + UD_48K) + 0x20 * UD_MC + 0x40 * FELUCCA_UAC_OUT + 0x08 * (FELUCCA_UAC_AS_FIRST || FELUCCA_UAC_SPLIT) + \
                      0x80 * (FELUCCA_UAC_MIDI_LAST == 1) + 0x04 * FELUCCA_UAC_OUT_FEEDBACK + 0x02 * FELUCCA_UAC_SPLIT + \
                      ((cdc) ? 0x01 + 2 * FELUCCA_USB_LAYOUT : 0))
 #define BCD_HI (0x03 + (FELUCCA_UAC_MIDI_LAST == 2) + 2 * FELUCCA_UAC_IAD + 0x08 * FELUCCA_UAC_OUT_24 + 0x10 * UA_CAPCODE + \
@@ -1148,6 +1195,29 @@ static const uint8_t DEV_DESC_PLAIN[18] = {D_DEV(0x0110, 0, 0, 0, 0)};
 static const uint8_t CFG_DESC_PLAIN[] = {D_CFG(CFG_LEN_PLAIN, AUD_NIF), D_AUDIO(0)};
 #endif
 typedef char cfg_plain_len_ok[sizeof CFG_DESC_PLAIN == CFG_LEN_PLAIN ? 1 : -1];
+#if FELUCCA_UAC_2CH
+/* the stereo input's (usb_uac_stereo): byte for byte those of a FELUCCA_UAC_CH 2, FELUCCA_UAC_48K 1 build */
+#undef UD_CH
+#undef UD_MAXP
+#undef UD_48K
+#undef UD_MC
+#undef D_FMT
+#undef FMT_LEN
+#define UD_CH 2u
+#define UD_MAXP (UA_MAXF48 * 4u)
+#define UD_48K 1
+#define UD_MC 0
+#define D_FMT(sub, bits) 14, 0x24, 2, 1, 2, (sub), (bits), 2, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00,   /* 44100, 48000 */
+#define FMT_LEN 14
+#if FELUCCA_UAC_IAD
+static const uint8_t DEV_DESC_TWO[18] = {D_DEV(0x0200, 0xEF, 0x02, 0x01, 0)};
+static const uint8_t CFG_DESC_TWO[] = {D_CFG(CFG_LEN_PLAIN, AUD_NIF), D_IAD(0, AUD_FN_NIF, 1, 1, 0), D_AUDIO(0)};
+#else
+static const uint8_t DEV_DESC_TWO[18] = {D_DEV(0x0110, 0, 0, 0, 0)};
+static const uint8_t CFG_DESC_TWO[] = {D_CFG(CFG_LEN_PLAIN, AUD_NIF), D_AUDIO(0)};
+#endif
+typedef char cfg_two_len_ok[sizeof CFG_DESC_TWO == CFG_LEN_PLAIN ? 1 : -1];
+#endif
 #if FELUCCA_CDC
 #define CFG_LEN (9 + 8 + AUD_LEN + CDC_LEN)
 #define USB_NIF (AUD_NIF + 2)
@@ -1357,7 +1427,11 @@ static int get_desc(uint32_t wvalue, const uint8_t **d, uint16_t *l)
             return 1;
         }
 #endif
+#if FELUCCA_UAC_2CH
+        *d = uac_two ? DEV_DESC_TWO : DEV_DESC_PLAIN;
+#else
         *d = USB_CDC_ON ? DEV_DESC : DEV_DESC_PLAIN;
+#endif
         *l = 18;
         return 1;
     case 2:
@@ -1365,6 +1439,13 @@ static int get_desc(uint32_t wvalue, const uint8_t **d, uint16_t *l)
         if (usb_ncm_on) {
             *d = CFG_DESC_NCM;
             *l = (uint16_t)sizeof CFG_DESC_NCM;
+            return 1;
+        }
+#endif
+#if FELUCCA_UAC_2CH
+        if (uac_two) {
+            *d = CFG_DESC_TWO;
+            *l = (uint16_t)sizeof CFG_DESC_TWO;
             return 1;
         }
 #endif
@@ -1580,6 +1661,10 @@ static void uac_stream(uint32_t alt)                    /* SET_INTERFACE, config
  * stream: silence packets until the next render primes the ring at the new rate. */
 static void uac_rate_set(uint32_t hz)
 {
+#if FELUCCA_UAC_2CH
+    if (!uac_two)                                       /* (all the channels: 44.1 kHz only) */
+        hz = UAC_RATE;
+#endif
     uint8_t r48 = FELUCCA_UAC_48K && hz >= (UAC_RATE + 48000u) / 2u;
     if (r48 == uac.r48)
         return;
@@ -2063,7 +2148,11 @@ static void ep0_service(void)
         if (s[4] != 0x84u || s[3] != 1u)
             goto stall;
 #if FELUCCA_UAC_48K
+#if FELUCCA_UAC_2CH
+        if ((s[1] == 0x83u && uac_two) || (s[1] == 0x81u && uac.r48)) {
+#else
         if (s[1] == 0x83u || (s[1] == 0x81u && uac.r48)) {
+#endif
             e0_send(RATE48, 3, wlength);
             return;
         }
@@ -2845,6 +2934,35 @@ static __attribute__((unused)) void usb_msc_switch(uint32_t on)
 }
 #endif
 
+#if FELUCCA_UAC_2CH
+/* present the audio input as the plain stereo one (on: the master, 44.1 or 48 kHz as the host asks) or with all its
+ * channels (off): main loop, or before usb_start. As usb_msc_switch: a change while attached drops off the bus, and
+ * usb_retry attaches again within a second with the other descriptors. As a disk or a host it changes nothing: call
+ * it again when the FM-1 is itself again */
+static __attribute__((unused)) void usb_uac_stereo(uint32_t on)
+{
+    on = on != 0;
+    if (on == uac_two)
+        return;
+#if FELUCCA_MSC
+    if (usb_msc_on)
+        return;
+#endif
+#if FELUCCA_USB_HOST
+    if (uh.on)
+        return;
+#endif
+    if (usb.up) {
+        usb.up = 0;                                     /* usb_poll (TIMER5) stops before the SIE goes */
+        RING_PUBLISH();
+        fm1_usb_off();
+    }
+    usb.config = 0;                                     /* (a render under way feeds the ring to its end: no harm) */
+    RING_PUBLISH();
+    uac_two = (uint8_t)on;
+}
+#endif
+
 #if FELUCCA_UAC
 /* ---- the audio input: audio.c produces (render start, then each block), TIMER5 consumes ---- */
 #if FELUCCA_UAC_HOST_CLOCK
@@ -2910,24 +3028,50 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
         return;
     }
     r = ua_r;
+#if FELUCCA_UAC_2CH
+    if (!uac.go || uac.ring48 != uac.r48) {             /* (re)start: silence ahead, then this render */
+        uint32_t i, c, prime = UA_PRIME;
+        uac.go = 0;
+        uac.ring48 = uac.r48;
+        if (uac.ring48) {                               /* the resampler starts from silence */
+            prime = UA_PRIME48;
+            for (i = 0; i < 2u * RS_H; i++)
+                ua_rs.x[i][0] = ua_rs.x[i][1] = 0.0f;
+            ua_rs.w = ua_rs.ph = 0;
+        }
+#else
     if (!uac.go) {                                      /* (re)start: silence ahead, then this render */
         uint32_t i, c;
-        for (i = 0; i < UA_PRIME; i++)
+        const uint32_t prime = UA_PRIME;
+#endif
+        for (i = 0; i < prime; i++)
             for (c = 0; c < UAC_NCH; c++)
                 ua_ring[(r + i) % UA_N][c] = 0;      /* (once a stream) */
         RING_PUBLISH();
-        ua_w = ua_add(r, UA_PRIME);
+        ua_w = ua_add(r, prime);
         RING_PUBLISH();
         uac.go = 1;
+#if FELUCCA_UAC_2CH
+        if (uac_two)
+            return;
+#endif
         ua_clear_app(ua_w, HALF_FRAMES);
         return;
     }
     fill = ua_fill(ua_w, r);
+#if FELUCCA_UAC_2CH
+    if (UA_N - fill <= (uac.ring48 ? UA_REND48 : HALF_FRAMES - 1u)) {   /* nobody reads: drop the half */
+#else
     if (UA_N - fill < HALF_FRAMES) {                    /* nobody reads: drop the half */
+#endif
         uac.overruns++;
         uac.feed = 0;
         return;
     }
+#if FELUCCA_UAC_2CH
+    if (uac_two)                                        /* (the app's channels are not sent) */
+        return;
+#endif
     ua_clear_app(ua_w, HALF_FRAMES);
 }
 
@@ -2939,7 +3083,11 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
 static int16_t *uac_ch_frame(uint32_t off, uint32_t *run)
 {
     uint32_t s;
+#if FELUCCA_UAC_2CH
+    if (!uac.feed || uac_two) {                         /* (stereo: the master alone) */
+#else
     if (!uac.feed) {
+#endif
         *run = 0;
         return 0;
     }
@@ -2965,8 +3113,8 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
         if (uac.ring48) {                               /* the resampler starts from silence */
             prime = UA_PRIME48;
             for (i = 0; i < 2u * RS_H; i++)
-                rs.l[i] = rs.r[i] = 0;
-            rs.w = rs.ph = 0;
+                ua_rs.l[i] = ua_rs.r[i] = 0;
+            ua_rs.w = ua_rs.ph = 0;
         }
 #endif
         for (i = 0; i < prime; i++)
@@ -2994,8 +3142,8 @@ static __attribute__((noinline)) void uac_render_start(void)   /* audio ISR, bef
         if (uac.ring48) {                               /* the resampler starts from silence */
             prime = UA_PRIME48;
             for (i = 0; i < 2u * RS_H; i++)
-                rs.l[i] = rs.r[i] = 0;
-            rs.w = rs.ph = 0;
+                ua_rs.l[i] = ua_rs.r[i] = 0;
+            ua_rs.w = ua_rs.ph = 0;
         }
 #endif
         for (i = 0; i < prime; i++) {
@@ -3036,7 +3184,59 @@ static inline int32_t uac_in24(int32_t v) { return v > 8388607 ? 8388607 : v < -
 #define UA_SMP(v) uac_in16(v)
 #endif
 
-#if FELUCCA_UAC_48K
+#if FELUCCA_UAC_2CH
+/* 44.1 -> 48 kHz (x 160 / 147), one block of the stereo input: each input frame enters the history, then the 1 or 2
+ * output frames whose newest input it is: phase ph, the window of UAC_FIR_N frames ending at it, the taps of phase ph (or
+ * of 159 - ph backwards: the filter is symmetric). The room: uac_render_start */
+static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
+{
+    uint32_t w = ua_w, i, j, made = 0, k = w % UA_N, h = ua_rs.w, ph = ua_rs.ph;
+    for (i = 0; i < n; i++) {
+        uint32_t s = h & (RS_H - 1u);
+        ua_rs.x[s][0] = ua_rs.x[s + RS_H][0] = (float)out[2u * i] * (1.0f / 256.0f);
+        ua_rs.x[s][1] = ua_rs.x[s + RS_H][1] = (float)out[2u * i + 1u] * (1.0f / 256.0f);
+        h++;
+        s = (h - UAC_FIR_N) & (RS_H - 1u);              /* the window: oldest .. this frame */
+        do {
+            const float *x = ua_rs.x[s];
+            float l = 0.0f, r = 0.0f;
+            if (ph < UAC_FIR_L / 2u) {
+                const float *c = UAC_FIR[ph];
+                for (j = UAC_FIR_N; j; j--, x += 2) {
+                    const float t = *c++;
+                    l += t * x[0];
+                    r += t * x[1];
+                }
+            } else {
+                const float *c = &UAC_FIR[UAC_FIR_L - 1u - ph][UAC_FIR_N - 1u];
+                for (j = UAC_FIR_N; j; j--, x += 2) {
+                    const float t = *c--;
+                    l += t * x[0];
+                    r += t * x[1];
+                }
+            }
+#if FELUCCA_UAC_TONE
+            {   /* bench: uac_tap's triangles at 48 kHz (not resampled), one per output frame */
+                static uint32_t q;
+                l = (float)((int32_t)(q < 50u ? q : 100u - q) * 1000 - 25000);
+                r = (float)((int32_t)(q < 50u ? 50u - q : q - 50u) * 1000 - 25000);
+                q = q == 99u ? 0u : q + 1u;
+            }
+#endif
+            ua_ring[k][0] = (int16_t)uac_s16((int32_t)(l < 0.0f ? l - 0.5f : l + 0.5f));
+            ua_ring[k][1] = (int16_t)uac_s16((int32_t)(r < 0.0f ? r - 0.5f : r + 0.5f));
+            k = k + 1u == UA_N ? 0u : k + 1u;
+            made++;
+            ph += UAC_FIR_M;
+        } while (ph < UAC_FIR_L);
+        ph -= UAC_FIR_L;
+    }
+    ua_rs.w = h;
+    ua_rs.ph = ph;
+    RING_PUBLISH();
+    ua_w = ua_add(w, made);
+}
+#elif FELUCCA_UAC_48K
 /* one tap into a sum, out of line and in registers only (docs/CPU.md: 64-bit multiplies inlined among loads, the
  * history's 16-bit ones above all, are what fails on the FM-1; here nothing is loaded and the product is used at once) */
 static __attribute__((noinline)) int64_t uac_mac48(int64_t a, int32_t t, int32_t x)
@@ -3049,7 +3249,7 @@ static __attribute__((noinline)) int64_t uac_mac48(int64_t a, int32_t t, int32_t
 #if UA_IN_PLAIN
 static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
 {
-    uint32_t w = ua_w, i, j, k = 0, h = rs.w, ph = rs.ph;
+    uint32_t w = ua_w, i, j, k = 0, h = ua_rs.w, ph = ua_rs.ph;
     if (UA_N - (w - ua_r) < n + n / 8u + 2u) {         /* nobody reads: drop the block (<= n * 160 / 147 + 1) */
         uac.overruns++;
         return;
@@ -3057,12 +3257,12 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
     for (i = 0; i < n; i++) {
         uint32_t s = h & (RS_H - 1u);
         int16_t l = (int16_t)uac_in16(out[2u * i]), r = (int16_t)uac_in16(out[2u * i + 1u]);
-        rs.l[s] = rs.l[s + RS_H] = l;
-        rs.r[s] = rs.r[s + RS_H] = r;
+        ua_rs.l[s] = ua_rs.l[s + RS_H] = l;
+        ua_rs.r[s] = ua_rs.r[s + RS_H] = r;
         h++;
         s = (h - UAC_FIR_N) & (RS_H - 1u);              /* the window: oldest .. this frame */
         do {
-            const int16_t *x = &rs.l[s];                /* R: x[2 * RS_H] */
+            const int16_t *x = &ua_rs.l[s];                /* R: x[2 * RS_H] */
             int64_t al = 0, ar = 0;
             int32_t yl, yr;
             if (ph < UAC_FIR_L / 2u) {
@@ -3084,8 +3284,8 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
             yr = uac_s16((int32_t)((ar + (1 << (UAC_FIR_Q - 1))) >> UAC_FIR_Q));
 #if FELUCCA_UAC_TONE
             {   /* bench: the triangles at 48 kHz (not resampled), one per output frame */
-                uint32_t t = rs.tone, q = t < 50u ? t : 100u - t, q2 = t < 50u ? 50u - t : t - 50u;
-                rs.tone = t == 99u ? 0u : t + 1u;
+                uint32_t t = ua_rs.tone, q = t < 50u ? t : 100u - t, q2 = t < 50u ? 50u - t : t - 50u;
+                ua_rs.tone = t == 99u ? 0u : t + 1u;
                 yl = (int32_t)q * 1000 - 25000;
                 yr = (int32_t)q2 * 1000 - 25000;
             }
@@ -3095,8 +3295,8 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
         } while (ph < UAC_FIR_L);
         ph -= UAC_FIR_L;
     }
-    rs.w = h;
-    rs.ph = ph;
+    ua_rs.w = h;
+    ua_rs.ph = ph;
     RING_PUBLISH();
     ua_w = w + k;
 }
@@ -3104,7 +3304,7 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
 static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
 {
     UA_RING();
-    uint32_t w = ua_w, i, j, k = 0, h = rs.w, ph = rs.ph;
+    uint32_t w = ua_w, i, j, k = 0, h = ua_rs.w, ph = ua_rs.ph;
     if (!UA_HAVE(ua_ring))
         return;
     if (UA_N - (w - ua_r) < n + n / 8u + 2u) {         /* nobody reads: drop the block (<= n * 160 / 147 + 1) */
@@ -3114,12 +3314,12 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
     for (i = 0; i < n; i++) {
         uint32_t s = h & (RS_H - 1u);
         int16_t l = out ? (int16_t)uac_in16(out[2u * i]) : 0, r = out ? (int16_t)uac_in16(out[2u * i + 1u]) : 0;
-        rs.l[s] = rs.l[s + RS_H] = l;
-        rs.r[s] = rs.r[s + RS_H] = r;
+        ua_rs.l[s] = ua_rs.l[s + RS_H] = l;
+        ua_rs.r[s] = ua_rs.r[s + RS_H] = r;
         h++;
         s = (h - UAC_FIR_N) & (RS_H - 1u);              /* the window: oldest .. this frame */
         do {
-            const int16_t *x = &rs.l[s];                /* R: x[2 * RS_H] */
+            const int16_t *x = &ua_rs.l[s];                /* R: x[2 * RS_H] */
             int64_t al = 0, ar = 0;
             int32_t yl, yr;
             if (ph < UAC_FIR_L / 2u) {
@@ -3141,8 +3341,8 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
             yr = uac_s16((int32_t)((ar + (1 << (UAC_FIR_Q - 1))) >> UAC_FIR_Q));
 #if FELUCCA_UAC_TONE
             {   /* bench: the triangles at 48 kHz (not resampled), one per output frame */
-                uint32_t t = rs.tone, q = t < 50u ? t : 100u - t, q2 = t < 50u ? 50u - t : t - 50u;
-                rs.tone = t == 99u ? 0u : t + 1u;
+                uint32_t t = ua_rs.tone, q = t < 50u ? t : 100u - t, q2 = t < 50u ? 50u - t : t - 50u;
+                ua_rs.tone = t == 99u ? 0u : t + 1u;
                 yl = (int32_t)q * 1000 - 25000;
                 yr = (int32_t)q2 * 1000 - 25000;
             }
@@ -3156,8 +3356,8 @@ static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
         } while (ph < UAC_FIR_L);
         ph -= UAC_FIR_L;
     }
-    rs.w = h;
-    rs.ph = ph;
+    ua_rs.w = h;
+    ua_rs.ph = ph;
     RING_PUBLISH();
     ua_w = w + k;
 }
@@ -3265,6 +3465,12 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
     uint32_t w = ua_w, i, k;
     if (!uac.feed)
         return;
+#if FELUCCA_UAC_2CH
+    if (uac.ring48) {
+        uac_tap48(out, n);
+        return;
+    }
+#endif
     for (i = 0, k = w % UA_N; i < n; i++, k = k + 1u == UA_N ? 0u : k + 1u) {   /* the master on 1 and 2 (the room:
                                                                                * uac_render_start) */
 #if FELUCCA_UAC_TONE
@@ -3450,8 +3656,13 @@ static uint32_t uac_size(void)
         uac.pend = 0;
         uac.since = 0;
     }
+#if FELUCCA_UAC_2CH
+    if (n > (uac.r48 ? UA_MAXF48 : UA_MAXF))
+        n = uac.r48 ? UA_MAXF48 : UA_MAXF;
+#else
     if (n > UA_MAXF)
         n = UA_MAXF;
+#endif
     uac.due -= (int32_t)n;
     return n;
 }
@@ -3463,9 +3674,10 @@ static uint32_t uac_size(void)
 static uint32_t uac_packet(uint32_t *dw)              /* as below, FELUCCA_UAC_CH samples a frame */
 {
     int16_t *d = (int16_t *)dw;
+    const uint32_t nch = UA_NOUT;
     uint32_t n = uac_size(), r, fill, h, k, i, c;
     if (!uac.go) {
-        for (i = 0; i < n * UAC_NCH; i++)
+        for (i = 0; i < n * nch; i++)
             d[i] = 0;
         return n;
     }
@@ -3479,13 +3691,22 @@ static uint32_t uac_packet(uint32_t *dw)              /* as below, FELUCCA_UAC_C
     h = uac.owe < n ? uac.owe : n;                      /* the rest of a hold first */
     uac.owe -= h;
     for (i = 0; i < h; i++)
-        for (c = 0; c < UAC_NCH; c++)
-            d[i * UAC_NCH + c] = ua_last[c];
+        for (c = 0; c < nch; c++)
+            d[i * nch + c] = ua_last[c];
     k = fill < n - h ? fill : n - h;
+#if FELUCCA_UAC_2CH
+    if (nch == 2u) {                                    /* the master's two of each frame: a word */
+        uint32_t at = r % UA_N;
+        uint32_t *o = (uint32_t *)(void *)(d + h * 2u);
+        for (i = 0; i < k; i++, at = at + 1u == UA_N ? 0u : at + 1u)
+            o[i] = *(const uint32_t *)(const void *)ua_ring[at];
+        i = h + k;
+    } else
+#endif
     {
         uint32_t at = r % UA_N, m = UA_N - at < k ? UA_N - at : k;   /* to the ring's end, then from its start */
         const uint32_t *f = (const uint32_t *)(const void *)ua_ring[at];
-        uint32_t *o = (uint32_t *)(void *)(d + h * UAC_NCH);
+        uint32_t *o = (uint32_t *)(void *)(d + h * nch);
         for (i = 0; i < m * UAC_NCH / 2u; i++)          /* (two samples a word: UAC_NCH even) */
             o[i] = f[i];
         f = (const uint32_t *)(const void *)ua_ring[0];
@@ -3494,15 +3715,15 @@ static uint32_t uac_packet(uint32_t *dw)              /* as below, FELUCCA_UAC_C
         i = h + k;
     }
     if (i < n) {                                        /* dry: hold the last frame, UA_HOLD more (above) */
-        const int16_t *last = i ? d + (i - 1u) * UAC_NCH : ua_last;
+        const int16_t *last = i ? d + (i - 1u) * nch : ua_last;
         uac.underruns++;
         uac.owe = UA_HOLD;
         for (; i < n; i++)
-            for (c = 0; c < UAC_NCH; c++)
-                d[i * UAC_NCH + c] = last[c];
+            for (c = 0; c < nch; c++)
+                d[i * nch + c] = last[c];
     }
-    for (c = 0; c < UAC_NCH; c++)
-        ua_last[c] = d[(n - 1u) * UAC_NCH + c];
+    for (c = 0; c < nch; c++)
+        ua_last[c] = d[(n - 1u) * nch + c];
     RING_PUBLISH();
     ua_r = ua_add(r, k);
     uac.pkts++;
@@ -4001,7 +4222,7 @@ static void uac_service(void)
     uac.wait = 0;
 #if UA_MC || UA_IN_PLAIN
     n = uac_packet(ep4tx);
-    fm1_usb_ep4_send(ep4tx, n * 2u * UAC_NCH);
+    fm1_usb_ep4_send(ep4tx, n * 2u * UA_NOUT);
 #else
     n = uac_packet((uint8_t *)ep4tx, uac.alt == 2u);
     fm1_usb_ep4_send(ep4tx, n * UA_CH * (uac.alt == 2u ? 3u : 2u));

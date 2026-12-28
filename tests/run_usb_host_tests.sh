@@ -59,7 +59,7 @@ for mode in host host-audio host-name host-msc host-msc-name host-msc-noraw host
     # Word splitting is intentional for the fixed compiler options above.
     "${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-function \
         -Wno-unused-variable -Wno-missing-field-initializers \
-        $SANITIZE -Ichip -Itests/stub $flags tests/usb_host_test.c -o "$USB_TEST_DIR/$mode"
+        $SANITIZE -Ichip $flags tests/usb_host_test.c -o "$USB_TEST_DIR/$mode"
     echo "$mode:"
     "$USB_TEST_DIR/$mode"
 done
@@ -72,6 +72,8 @@ done
 # and the output as two functions (FELUCCA_UAC_SPLIT, TEST_SPLIT), named or not, alone, and with all of the above;
 # the rings lent by the app (FELUCCA_UAC_MEM, TEST_MEM) in stereo, in 4 channels with the options on, and in 8 without
 # the output; the stereo input as a capture, and the streaming interfaces first (FELUCCA_UAC_AS_FIRST), for the check below.
+# the input that switches between ten channels and stereo at 44.1 or 48 kHz (FELUCCA_UAC_2CH), its stereo descriptors those of
+# the stereo build before it (TEST_DESC_ONLY).
 # Each run prints its bcdDevice and a CRC of its descriptors (bcdDevice and the serial string's index left out): two
 # configurations with one bcdDevice must have the same descriptors, so a host never takes two for one
 for flags in "" "-DTEST_OUT=0" "-DTEST_CH=4" "-DTEST_CH=4 -DTEST_24=1" "-DTEST_CH=4 -DTEST_24=1 -DTEST_CDC=1" "-DTEST_CH=4 -DTEST_TAP=1 -DTEST_OUT=0" "-DTEST_CH=8 -DTEST_TAP=1 -DTEST_OUT=0" \
@@ -85,7 +87,10 @@ for flags in "" "-DTEST_OUT=0" "-DTEST_CH=4" "-DTEST_CH=4 -DTEST_24=1" "-DTEST_C
              "-DTEST_SPLIT=1 -DTEST_NAMES=1 -DTEST_FB=1 -DTEST_O24=1 -DTEST_HC=1 -DTEST_CH=4 -DTEST_24=1" \
              "-DTEST_MEM=1" "-DTEST_MEM=1 -DTEST_OUT=0" "-DTEST_MEM=1 -DTEST_CH=4 -DTEST_24=1 -DTEST_HC=1 -DTEST_FB=1 -DTEST_O24=1" \
              "-DTEST_MEM=1 -DTEST_CH=8 -DTEST_OUT=0" \
-             "-DFELUCCA_UAC_CAPTURE=1 -DTEST_GOLDEN=0" "-DFELUCCA_UAC_AS_FIRST=1 -DTEST_GOLDEN=0"; do
+             "-DFELUCCA_UAC_CAPTURE=1 -DTEST_GOLDEN=0" "-DFELUCCA_UAC_AS_FIRST=1 -DTEST_GOLDEN=0" \
+             "-DTEST_OUT=0 -DFELUCCA_UAC_48K=1 -DTEST_DESC_ONLY=1" "-DTEST_CH=10 -DTEST_TAP=1 -DTEST_OUT=0 -DFELUCCA_UAC_2CH=1" \
+             "-DTEST_OUT=0 -DFELUCCA_UAC_48K=1 -DFELUCCA_UAC_MIDI_LAST=1 -DTEST_DESC_ONLY=1" \
+             "-DTEST_CH=10 -DTEST_TAP=1 -DTEST_OUT=0 -DFELUCCA_UAC_2CH=1 -DFELUCCA_UAC_MIDI_LAST=1 -DFELUCCA_UAC_DEEP=1"; do
     # Word splitting is intentional for the fixed compiler options above.
     "${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-function \
         -Wno-unused-variable -Wno-missing-field-initializers \
