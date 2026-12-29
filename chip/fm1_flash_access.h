@@ -72,7 +72,9 @@ FM1_INLINE void irq_restore(uint32_t f)
 /* CPU0, with its interrupts off: ICFG bit 8 (irq_save, the SDK's local_irq_save) or bit 9 (cli) clear, as the SDK's
  * cpu_irq_disabled counts them ((icfg & 0x300) != 0x300). The second core is checked only in a build that has it
  * (FM1_CPU1, defined before the first BSP header): one without it never starts CPU1, so it neither holds CPU1 at its
- * start nor depends on that; a CPU1 running there is not this build's (as before this gate). */
+ * start nor depends on that; a CPU1 running there is not this build's (as before this gate).
+ * CPU1 is held while C1_CON bit 1 is set. Bit 3 says nothing: the start sets it, but on an FM-1 it reads 0 with CPU1
+ * held, idle or in a job (0x01000002 held, 0x01000000 running, as in the SDK's own crash log). */
 FM1_INLINE int fm1_flash_access_ok(void)
 {
     if (FM1_FLASH_CORE() != 0 || (FM1_FLASH_ICFG_READ() & 0x300u) == 0x300u)
@@ -82,7 +84,7 @@ FM1_INLINE int fm1_flash_access_ok(void)
         uint32_t c;
         FM1_FLASH_SYNC();
         c = FM1_FLASH_C1_CON;
-        return !(c & 8u) || (c & 2u) || fm1_flash_cpu1_idle == 1u;
+        return (c & 2u) || fm1_flash_cpu1_idle == 1u;
     }
 #else
     return 1;

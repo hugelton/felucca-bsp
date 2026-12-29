@@ -154,7 +154,9 @@ static void fm1_delay_ms(uint32_t ms) { (void)ms; }
 #define fm1_usb_sof_take mock_zero
 #define RING_PUBLISH() ((void)0)
 #define FELUCCA_UAC 1
+#ifndef FELUCCA_UAC_48K
 #define FELUCCA_UAC_48K 0
+#endif
 #define FELUCCA_UAC_OUT TEST_OUT
 #define FELUCCA_UAC_CH TEST_CH
 #if !defined(TEST_TAP) && !defined(FELUCCA_UAC_CAPTURE)
@@ -327,8 +329,105 @@ static void test_tap(void)
     printf("USB audio: the tap's master and uac_ch_frame's channels, %u frames, %u channels: OK\n", (unsigned)got, (unsigned)UAC_NCH);
 }
 
+#if FELUCCA_UAC_2CH
+/* the input presented as the stereo one and back (usb_uac_stereo): its descriptors, the rates each takes, and a sine
+ * recorded at each: the channels a packet holds, no frame lost, the sine's level and what is left beside it */
+static uint32_t rate_get(uint8_t rq)                    /* GET_CUR 0x81, GET_MAX 0x83 */
+{
+    static uint8_t got[3];
+    uint8_t s[8] = {0xA2, rq, 0, 1, 0x84, 0, 3, 0};
+    memcpy(ep0buf, s, 8);
+    regs[0][17] = 1;
+    common[S_INTRTX1] = 1;
+    usb_poll();
+    common[S_INTRTX1] = 0;
+    memcpy(got, ep0buf, 3);
+    regs[0][17] = 0;
+    return got[0] | (uint32_t)got[1] << 8 | (uint32_t)got[2] << 16;
+}
+static void two_record(uint32_t ask, uint32_t rate, uint32_t nch, double hz)
+{
+    static double y[60000];
+    static int32_t out[2u * HALF_FRAMES];
+    uint32_t ms, i, c, acc = 0, t = 0, n = 0, pkts = 0, run, under = uac.underruns, over = uac.overruns;
+    usb_start();
+    setup(0x00, 9, 1, 0);
+    uac_rate_set(ask);
+    setup(0x01, 11, 1, UAC_AS_IF);
+    assert(uac.alt == 1 && rate_get(0x81) == rate && rate_get(0x83) == (nch == 2u ? 48000u : 44100u));
+    for (ms = 0; ms < 1100u; ms++) {
+        if (regs[4][17] & 1u) {                         /* the host takes the queued packet */
+            uint32_t k = in_len / (2u * nch);
+            assert(in_len % (2u * nch) == 0 && k >= rate / 1000u - 1u && k <= rate / 1000u + 2u && in_len <= UAC_MAXP);
+            for (i = 0; i < k; i++) {
+                const uint8_t *b = in_pkt + i * 2u * nch;
+                int16_t v[UAC_NCH];
+                memcpy(v, b, 2u * nch);
+                assert(v[1] >= -v[0] - 1 && v[1] <= -v[0] + 1);
+                for (c = 2; c < nch; c++)
+                    assert(v[c] == 0 || v[c] == (int16_t)(100u * c));
+                if (ms > 40u && n < 60000u)
+                    y[n++] = v[0] / 32768.0;
+            }
+            regs[4][17] = 0;
+            pkts++;
+        }
+        usb_poll();
+        for (acc += 441176u; acc >= HALF_FRAMES * 10000u; acc -= HALF_FRAMES * 10000u) {
+            uac_render_start();
+            for (i = 0; i < HALF_FRAMES; i++, t++) {
+                int16_t *p = uac_ch_frame(i, &run);
+                assert(!p == (!uac.feed || nch == 2u));
+                for (c = 0; p && c < UAC_NCH - 2u; c++)
+                    p[c] = (int16_t)(100u * (c + 2u));
+                out[2u * i] = (int32_t)lrint(4194304.0 * sin(2.0 * M_PI * hz * t / 44100.0));
+                out[2u * i + 1u] = -out[2u * i];
+            }
+            uac_tap(out, HALF_FRAMES);
+        }
+    }
+    {
+        double w = 2.0 * M_PI * hz / rate, a = 0, b = 0, e = 0;
+        for (i = 0; i < rate; i++)
+            a += y[i] * sin(w * i), b += y[i] * cos(w * i);
+        a *= 2.0 / rate, b *= 2.0 / rate;
+        for (i = 0; i < rate; i++) {
+            double d = y[i] - a * sin(w * i) - b * cos(w * i);
+            e += d * d;
+        }
+        a = 10.0 * log10((a * a + b * b) / 0.25);
+        b = 10.0 * log10(e / rate / 0.125);
+        printf("USB audio, %u channels at %u (asked %u), %.0f Hz: level %+.2f dB, the rest %.1f dB, %u packets, ring %u..%u\n",
+               nch, rate, ask, hz, a, b, pkts, uac.fill_lo, uac.fill_hi);
+        assert(a > -0.1 && a < 0.1 && b < -70.0);
+    }
+    assert(pkts > 1090u && uac.underruns == under && uac.overruns == over);
+    setup(0x01, 11, 0, UAC_AS_IF);
+    uac_render_start();
+}
+static void test_two(void)
+{
+    uint32_t k;
+    for (k = 0; k < 3u; k++) {                          /* all channels, stereo, all channels, .. */
+        usb_uac_stereo(0);
+        two_record(44100u, 44100u, UAC_NCH, 1000.0);
+        two_record(48000u, 44100u, UAC_NCH, 1000.0);    /* (a host that asks anyway: refused, still 44.1) */
+        usb_uac_stereo(1);
+        assert(!usb.up && !usb.config);                 /* off the bus: the host reads it afresh */
+        two_record(44100u, 44100u, 2, 1000.0);
+        two_record(48000u, 48000u, 2, 1000.0);
+        two_record(48000u, 48000u, 2, 10000.0);
+        two_record(44100u, 44100u, 2, 10000.0);
+    }
+    bcd_line();                                         /* (one bcdDevice with the stereo build's, so one CRC) */
+}
+#endif
 int main(void)
 {
+#if FELUCCA_UAC_2CH
+    test_two();
+    return 0;
+#endif
     test_tap();
     return 0;
 }
@@ -1254,6 +1353,10 @@ static void test_mem_cycles(void)
 
 int main(void)
 {
+#ifdef TEST_DESC_ONLY
+    bcd_line();
+    return 0;
+#endif
 #if TEST_MEM
     test_mem_unlent("before the first lend");
     mem_lend();

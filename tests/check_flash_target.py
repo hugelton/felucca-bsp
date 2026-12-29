@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="fm1-flash-target-") as tmp:
                                      "-DFM1_FLASH_WRITE_REGIONS(X)=X(0x100000u,0x400000u)"])]:
         command(*cc, *flags, *opts, "-c", "examples/hwtest/hwtest.c", "-o", f"{dest}/{name}.o")
         extra = [f"{dest}/cpu1-entry.o"] if name in ("cpu1", "fallback") else []
-        command(f"{tc}/pi32v2/bin/ld", "-T", "examples/hwtest/app.ld",
+        command(f"{tc}/pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", "examples/hwtest/app.ld",
                 f"{dest}/crt0.o", f"{dest}/vec.o", f"{dest}/isr.o", *extra,
                 f"{dest}/{name}.o", "-o", f"{dest}/{name}.elf")
         command(f"{tc}/common/bin/objdump", "-d", "-mcpu=r3", "-mattr=+fprev1", "-j", ".ram_text", f"{dest}/{name}.elf")

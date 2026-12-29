@@ -21,7 +21,10 @@ static struct {
     uint32_t last;                  /* the time the model was last advanced */
     uint8_t busy, suspended, wel, erased, sus_pending;
     uint32_t sus_at;                /* when a requested suspend takes effect */
-    uint32_t suspends, resumes, resumes_idle, erases, invals;
+    uint32_t lag, lag_set;                 /* status reads after a resume that still show WIP 0 */
+    uint32_t sus_bit;               /* the SR2 bit that shows SUS (0x04: SUS2's bit in the model by default, or 0x80) */
+    uint32_t suspends, resumes, resumes_idle, erases, invals, progs;
+    uint32_t prog_n;                /* the last page program's bytes */
 } nor;
 
 static void nor_advance(void)
@@ -58,12 +61,16 @@ static void tick(uint32_t us) { nor.now += us * 24u; nor_advance(); }
 static uint32_t sr1(void)
 {
     tick(1);
+    if (nor.lag) {
+        nor.lag--;
+        return (uint32_t)nor.wel << 1;
+    }
     return (uint32_t)((nor.busy && !nor.suspended) || nor.sus_pending) | (uint32_t)nor.wel << 1;
 }
 static uint32_t sr2(void)
 {
     tick(1);
-    return nor.suspended && nor.mode != M_NO_SUS_BIT ? 0x04u : 0u;
+    return nor.suspended && nor.mode != M_NO_SUS_BIT ? (nor.sus_bit ? nor.sus_bit : 0x04u) : 0u;
 }
 static void erase_cmd(uint32_t off)
 {
@@ -72,6 +79,15 @@ static void erase_cmd(uint32_t off)
     if (!nor.wel || nor.busy)
         return;
     nor.busy = 1; nor.erased = 0; nor.erase_done = 0; nor.wel = 0; nor.erases++;
+}
+static void prog_cmd(uint32_t off, const uint8_t *src, uint32_t n)   /* (a page program: busy as an erase, its time) */
+{
+    (void)off;
+    (void)src;
+    tick(1);
+    if (!nor.wel || nor.busy)
+        return;
+    nor.busy = 1; nor.erased = 0; nor.erase_done = 0; nor.wel = 0; nor.progs++; nor.prog_n = n;
 }
 static void nor_cmd(uint32_t c)
 {
@@ -89,6 +105,7 @@ static void nor_cmd(uint32_t c)
         if (nor.suspended) {
             nor.suspended = 0;
             nor.resumes++;
+            nor.lag = nor.lag_set;
         } else if (nor.mode != M_LATE_STICKY) {
             nor.sus_pending = 0;                /* (a suspend not taken yet: cancelled) */
             nor.resumes_idle++;
@@ -98,6 +115,7 @@ static void nor_cmd(uint32_t c)
 #define FLS_SR1() sr1()
 #define FLS_SR2() sr2()
 #define FLS_ERASE(off) erase_cmd(off)
+#define FLS_PROG(off, src, n) prog_cmd(off, src, n)
 #define FLS_CMD(c) nor_cmd(c)
 #define FLS_INVAL(off) ((void)(off), nor.invals++)
 
@@ -139,6 +157,7 @@ static int run(int mode, uint32_t erase_us, uint32_t slice_us)
     job.quiet_n = 8;
     return fls_erase(0x97000u, &job);
 }
+static void fresh(void) { memset(&nor, 0, sizeof nor); nor.mode = M_NORMAL; nor.erase_need = 8000u * 24u; memset(&job, 0, sizeof job); job.slice_us = FLS_SLICE_US; job.quiet = quiet; job.quiet_n = 8; }
 static int quiet_kept(void) { return quiet[0] == 0x1234 && quiet[7] == 0x1234; }
 static int silenced(void) { return quiet[0] == 0 && quiet[7] == 0; }
 
@@ -190,12 +209,74 @@ int main(void)
     CHECK(rc == 0 && nor.erased && !nor.suspended && !job.held && quiet_kept() && job.windows == 2u, "ends at the suspend: rc %d windows %u susp %u took %u", rc, job.windows, nor.suspends, job.took_us);
     CHECK(nor.resumes_idle == 1u && job.nosus == 1u, "ends at the suspend: %u idle resumes, nosus %u", nor.resumes_idle, job.nosus);
 
+    /* a part a reset left suspended (3 ms of an 8 ms erase done): without the boot's resume an erase command is ignored and
+     * the sector reads dirty with WIP 0 (the erase "done"); the boot's resume finishes it; a part not suspended is sent nothing */
+    fresh();
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_erase(0x97000u, &job);
+    CHECK(rc == 0 && !nor.erased && job.windows == 1u && !job.held, "left suspended, no boot resume: rc %d erased %d windows %u", rc, nor.erased, job.windows);
+    fresh();
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_boot_resume();
+    CHECK(rc == 0 && nor.erased && !nor.busy && !nor.suspended && nor.resumes == 1u, "boot resume: rc %d erased %d resumes %u", rc, nor.erased, nor.resumes);
+    nor.erased = 0;
+    memset(&job, 0, sizeof job); job.slice_us = FLS_SLICE_US; job.quiet = quiet; job.quiet_n = 8;
+    rc = fls_erase(0x97000u, &job);
+    CHECK(rc == 0 && nor.erased && job.windows > 1u, "erase after the boot resume: rc %d erased %d windows %u", rc, nor.erased, job.windows);
+    fresh();
+    nor.busy = 0; nor.suspended = 0;
+    rc = fls_boot_resume();
+    CHECK(rc == 0 && nor.resumes == 0u && nor.resumes_idle == 0u, "boot resume on an idle part: rc %d, %u+%u resumes", rc, nor.resumes, nor.resumes_idle);
+
+    /* the boot resume with SUS read at 0x80, and with WIP lagging the 7Ah by two status reads (the two thrown away) */
+    fresh(); nor.sus_bit = 0x80u; nor.lag_set = 2u;
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_boot_resume();
+    CHECK(rc == 0 && nor.erased && !nor.busy && nor.resumes == 1u, "boot resume, SUS 0x80, WIP lag: rc %d erased %d busy %d", rc, nor.erased, nor.busy);
+    /* a part that stays busy after the 7Ah: -4 at the bound (the caller, fl_jedec_ram, ends it with fl_reset_busy) */
+    fresh(); nor.mode = M_STUCK;
+    nor.busy = nor.suspended = 1; nor.erase_done = 3000u * 24u;
+    rc = fls_boot_resume();
+    CHECK(rc == -4 && nor.resumes == 1u, "boot resume of a stuck part: rc %d", rc);
+
     /* errors */
     rc = run(M_NO_WEL, 8000, FLS_SLICE_US);
     CHECK(rc == -3 && nor.erases == 0u && quiet_kept(), "no WEL: rc %d", rc);
     rc = run(M_STUCK, 8000, FLS_SLICE_US);
     CHECK(rc == -4 && job.held && silenced(), "never ready: rc %d", rc);
     CHECK(job.windows == FLS_SLICES_MAX + 1u, "never ready: %u windows", job.windows);
+
+    /* a page program in windows as an erase (fls_job_t n): a whole page ~2 ms on the FM-1 held the interrupts off,
+     * USB audio's 1 ms packets missed (2026-12-08). Done, never left suspended, no window much past the slice */
+    {
+        static const uint8_t page[256];
+        static const uint32_t slices[2] = {400u, FLS_SLICE_US};
+        for (int k = 0; k < 2; k++) {
+            memset(&nor, 0, sizeof nor);
+            nor.mode = M_NORMAL;
+            nor.erase_need = 2073u * 24u;
+            win_max_us = gaps = 0;
+            memset(&job, 0, sizeof job);
+            job.slice_us = slices[k];
+            job.src = page;
+            job.n = 256u;
+            rc = fls_erase(0x97000u, &job);
+            CHECK(rc == 0 && nor.erased && !nor.busy && !nor.suspended && nor.progs == 1u && nor.erases == 0u &&
+                  nor.prog_n == 256u, "program: rc %d done %d susp %d progs %u erases %u", rc, nor.erased,
+                  nor.suspended, nor.progs, nor.erases);
+            CHECK(win_max_us <= slices[k] + 60u && !job.held, "program: longest window %u us held %d", win_max_us, job.held);
+            printf("2 ms page program, %u us slices: %u windows, longest %u us\n", slices[k], job.windows, win_max_us);
+        }
+        memset(&nor, 0, sizeof nor);             /* a part that ignores 75h on a program: one window waits it out */
+        nor.mode = M_NO_SUSPEND;
+        nor.erase_need = 2073u * 24u;
+        memset(&job, 0, sizeof job);
+        job.slice_us = 400u;
+        job.src = page;
+        job.n = 256u;
+        rc = fls_erase(0x97000u, &job);
+        CHECK(rc == 0 && nor.erased && job.windows == 1u && job.held, "program, no suspend: rc %d windows %u", rc, job.windows);
+    }
 
     printf(fails ? "flash_slice_test: %d FAILED\n" : "flash_slice_test: all passed\n", fails);
     return fails != 0;

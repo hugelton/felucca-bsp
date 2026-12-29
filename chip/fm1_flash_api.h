@@ -67,6 +67,9 @@ static int fl_erase4k(uint32_t off, uint32_t *took_us)
 #ifndef FL_ERASE_HELD                              /* an erase that held the interrupts off for the whole of it */
 #define FL_ERASE_HELD() ((void)0)
 #endif
+#ifndef FLS_SLICE_NOW
+#define FLS_SLICE_NOW() FLS_SLICE_US                /* (the caller's choice now: fm1-base's shorter while USB audio is taken) */
+#endif
 static int fl_erase_window(uint32_t off, uint32_t op, fls_job_t *j)
 {
     uint32_t f, t;
@@ -90,9 +93,19 @@ static int fl_blank_xip(uint32_t off)              /* the sector reads all 0xFF 
             return 0;
     return 1;
 }
+static int fl_erase4k_sliced(uint32_t off, uint32_t *took_us, int32_t *quiet, uint32_t quiet_n);
+/* a stepped erase (its windows the caller's: fl_erase_window) ended: one that took more than a window and is not seen
+ * blank through the plain window erased again whole, as fl_erase4k_sliced does. 0 or an error */
+static int fl_erase_stepped_end(uint32_t off, const fls_job_t *j)
+{
+    uint32_t took;
+    if (j->windows > 1u && !((SFCENC_CON & 2u) && off >= FM1_FLASH_PLAIN_LO && fl_blank_xip(off)))
+        return fl_erase4k_sliced(off, &took, 0, 0);
+    return 0;
+}
 static int fl_erase4k_sliced(uint32_t off, uint32_t *took_us, int32_t *quiet, uint32_t quiet_n)
 {
-    fls_job_t j = { FLS_SLICE_US, quiet, quiet_n, 0, 0, 0, 0 };   /* (volatile: the DMA reads it) */
+    fls_job_t j = { FLS_SLICE_NOW(), quiet, quiet_n, 0, 0, 0, 0 };   /* (volatile: the DMA reads it) */
     int rc;
     if (!FL_WRITE_OK(off, 0x1000u) || (off & 0xFFFu))
         return FL_ERR_RANGE;
@@ -114,6 +127,10 @@ static int fl_erase4k_sliced(uint32_t off, uint32_t *took_us, int32_t *quiet, ui
 }
 #endif
 
+#ifndef FL_PROG_CHUNK
+#define FL_PROG_CHUNK 256u                      /* bytes a page program at most (each with the interrupts off: a whole page
+                                                 * ~1.5 to 2 ms; less keeps the interrupts' gaps short, USB audio's 1 ms) */
+#endif
 static int fl_write(uint32_t off, const uint8_t *src_ram, uint32_t n)
 {
     uint32_t took, o, left;
@@ -133,6 +150,7 @@ static int fl_write(uint32_t off, const uint8_t *src_ram, uint32_t n)
         uint32_t chunk = 256u - (off & 0xFFu), f;
         int rc;
         if (chunk > n) chunk = n;
+        if (chunk > FL_PROG_CHUNK) chunk = FL_PROG_CHUNK;
         f = irq_save();
         FM1_FLASH_ENTER();
         rc = FL_FAR(fl_prog_ram)(off, src_ram, chunk, &took);
@@ -143,6 +161,44 @@ static int fl_write(uint32_t off, const uint8_t *src_ram, uint32_t n)
     }
     return 0;
 }
+
+#if FL_ERASE_SLICED
+/* fl_write's page programs in windows as an erase (fls_job_t n), the interrupts on between them and FLS_GAP's hook run:
+ * for the main loop's data writes only (a whole page held the interrupts ~2 ms: USB audio's packets missed,
+ * 2026-12-08), never from an update or an interrupt (fl_write: one window a page, as before) */
+#ifndef FLS_PROG_CHUNK
+#define FLS_PROG_CHUNK 128u                     /* a windowed program's bytes at most: sending them is part of its first
+                                                 * window (256 took it to ~0.48 ms with the interrupts off) */
+#endif
+static int fl_write_sliced(uint32_t off, const uint8_t *src_ram, uint32_t n)
+{
+    uint32_t o, left;
+    if (!n) return 0;
+    if (!FL_READ_OK(off, n)) return FL_ERR_RANGE;
+    for (o = off, left = n; left; ) {
+        uint32_t chunk = 256u - (o & 0xFFu);
+        if (chunk > left) chunk = left;
+        if (!FL_WRITE_OK(o, chunk)) return FL_ERR_RANGE;
+        o += chunk; left -= chunk;
+    }
+    if (!FL_RAM_OK(src_ram, n)) return FL_ERR_BUFFER;
+    while (n) {
+        uint32_t chunk = 256u - (off & 0xFFu);
+        int rc;
+        if (chunk > n) chunk = n;
+        if (chunk > FLS_PROG_CHUNK) chunk = FLS_PROG_CHUNK;
+        {
+            fls_job_t j = { FLS_SLICE_NOW(), 0, 0, 0, 0, 0, 0, src_ram, chunk };
+            rc = fls_erase(off, &j);
+            if (j.held)
+                FL_ERASE_HELD();
+        }
+        if (rc) return rc;
+        off += chunk; src_ram += chunk; n -= chunk;
+    }
+    return 0;
+}
+#endif
 
 static int fl_read(uint32_t off, uint8_t *dst_ram, uint32_t n)
 {

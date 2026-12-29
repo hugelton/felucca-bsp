@@ -21,6 +21,7 @@
  *   FLS_SR1()          status register 1 (05h): bit 0 WIP, bit 1 WEL
  *   FLS_SR2()          status register 2 (35h): bits 2 / 7 SUS1 / SUS2 (S10 / S15)
  *   FLS_ERASE(off)     20h + address
+ *   FLS_PROG(off, src, n)  02h + address + n bytes (a page program: fls_job_t n > 0)
  *   FLS_CMD(c)         a one-byte command (06h WREN, 75h suspend, 7Ah resume)
  *   FLS_INVAL(off)     drop the sector's cache lines
  * Everything in fls_window runs with the XIP off (inlined into a .ram_text function, fm1_flash.h fl_erase_window_ram):
@@ -46,6 +47,9 @@
 #define FLS_SLICES_MAX 200u         /* windows before the rest is waited out in one (200 ms of erase time) */
 #endif
 #define FLS_TPU 24u                 /* ticks per us */
+#ifndef FLS_PROG
+#error "fm1_flash_slice.h: FLS_PROG(off, src, n) (02h + address + n bytes) is the caller's, as FLS_ERASE"
+#endif
 
 enum { FLS_START = 0, FLS_RESUME = 1 };
 enum { FLS_DONE = 0, FLS_SUSPENDED = 1, FLS_HELD = 2 };   /* (< 0: errors, as fl_erase4k_ram's) */
@@ -58,6 +62,11 @@ typedef struct {
     uint32_t windows;               /* windows taken */
     uint8_t held;                   /* a window waited the erase out (no suspend, or FLS_SLICES_MAX) */
     uint8_t nosus;                  /* suspends whose WIP cleared without a SUS bit */
+    const uint8_t *src;             /* n > 0: a page program of src's n bytes (FLS_PROG, 02h: in RAM, one page, no
+                                     * wrap) in place of the erase, suspended and resumed the same way (P25Q80H §10.36:
+                                     * 75h suspends a program as an erase; a whole page held the interrupts ~2 ms,
+                                     * USB audio's packets missed, 2026-12-08) */
+    uint32_t n;
 } fls_job_t;
 
 /* one window, the XIP off: START issues the erase, RESUME resumes it; then the erase runs for slice_us at most and
@@ -82,9 +91,13 @@ FLS_INL int fls_window(uint32_t off, uint32_t op, fls_job_t *j)
         if (start) {                            /* WREN sent: WEL set, then the erase */
             if (!(sr & 2u))
                 return -3;
-            FLS_ERASE(off);
+            if (j->n)
+                FLS_PROG(off, j->src, j->n);   /* (its bytes sent count in the window: t from its start) */
+            else {
+                FLS_ERASE(off);
+                t = FLS_NOW();
+            }
             start = 0;
-            t = FLS_NOW();
             continue;
         }
         if (phase == FLS_W_HOLD && !j->held) {
@@ -132,6 +145,35 @@ FLS_INL int fls_window(uint32_t off, uint32_t op, fls_job_t *j)
     }
     FLS_INVAL(off);                             /* (an interrupt between windows may have cached the sector mid-erase) */
     return rc;
+}
+
+/* the boot's, before the first erase: a part a reset left suspended (SUS1 / SUS2 set) is resumed and waited out, else the
+ * next erase command would be ignored with WIP 0 (taken as done). Nothing is sent to a part not suspended. 0 = idle;
+ * -4 = still busy at FLS_HOLD_US (the caller ends it: fl_reset_busy). 7Ah sets WIP "immediately" (datasheet 10.43), but a
+ * status read in the same instant may still show 0: two reads are thrown away first */
+#ifndef FLS_BSR                              /* the boot's status read: 0x05 SR1, 0x35 SR2 (a firmware may make it one call) */
+#define FLS_BSR(c) ((c) == 0x35u ? FLS_SR2() : FLS_SR1())
+#endif
+FLS_INL int fls_boot_resume(void)
+{
+    uint32_t t = 0, n = 0, cmd = 0x35u, sr;        /* one status-read site in a loop: .ram_text code that is run once */
+    for (;;) {
+        sr = FLS_BSR(cmd);
+        if (!n) {                                   /* SR2: suspended? */
+            if (!(sr & 0x84u))
+                return 0;
+            FLS_CMD(0x7Au);
+            cmd = 0x05u;
+            t = FLS_NOW();
+        } else if (n >= 3u) {                       /* (reads 1 and 2: thrown away) */
+            if (!(sr & 1u))
+                return 0;
+            if ((uint32_t)(FLS_NOW() - t) > FLS_HOLD_US * FLS_TPU)
+                return -4;
+        }
+        if (n < 3u)
+            n++;
+    }
 }
 
 #ifdef FLS_WINDOW_FN

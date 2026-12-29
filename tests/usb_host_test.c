@@ -4,8 +4,10 @@
  * Ported from Melodee; source revisions and MPL permission: see NOTICE. */
 /* USB MIDI host (chip/usb_host.c, usb_host_desc.h): the production code against a model of the SIE and of
  * what hangs on the cable. The model answers EP0 requests the way a keyboard, a hub and a mass-storage stick do,
- * so this tests the enumeration order, the hub handling, the packet filter and the fault paths. It does not test
- * the controller: the register sequences come from the AC79 SDK's USB0 host code and need a bench. */
+ * so this tests the enumeration order, the hub handling, the packet filter and the fault paths. With
+ * FELUCCA_USB_HOST_MSC the stick speaks bulk-only transport too (a CBW on bulk OUT, its data and CSW on bulk IN, over a
+ * small disk image), with stalls, a slow device and a cable pulled. It does not test the controller: the register
+ * sequences come from the AC79 SDK's USB0 host code and need a bench. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,7 +16,13 @@
 #include "../chip/fm1_usb.h"
 
 /* ------------------------------------------------------- the devices --- */
-enum { KBD, HUB, STICK, NDEV };
+enum { KBD, HUB, STICK, HID, SYN, NDEV };   /* SYN: a second MIDI device (the two-device tests) */
+/* a device the host does not run: the stick, unless the host takes sticks (FELUCCA_USB_HOST_MSC), then a HID keyboard */
+#if FELUCCA_USB_HOST_MSC
+#define UNSUP HID
+#else
+#define UNSUP STICK
+#endif
 typedef struct {
     uint8_t addr, cfg, alt, present, in_default;
     uint8_t cls, mps0;
@@ -25,7 +33,7 @@ typedef struct {
     uint32_t seen_set_cfg, seen_set_if, seen_probe;
 } dev_t_;
 static dev_t_ dev[NDEV];
-static uint8_t kbd_cfg[128], stick_cfg[64], hub_cfg[32];
+static uint8_t kbd_cfg[128], stick_cfg[64], hub_cfg[32], syn_cfg[328];
 static uint16_t kbd_cfg_len;
 static int root;                        /* the device on the root port, -1 none */
 static uint8_t str_on;                  /* the devices answer string requests (the keyboard has a product string) */
@@ -61,12 +69,29 @@ static uint16_t build_kbd_cfg(uint8_t *d, int with_out)
     return n;
 }
 
+/* the synth's configuration as long as the Digitone II's full-speed audio one (dn2-wishes usb-fs-audio.md: 0x148 B, UAC2
+ * first, its MIDI interface last): an audio control interface, an audio streaming one with 233 bytes of class
+ * descriptors, then the keyboard's MIDI interface; the MIDI endpoints end past byte 320 */
+static void build_syn_cfg(void)
+{
+    static const uint8_t ac[] = {9, 4, 0, 0, 0, 1, 1, 0x20, 0, 9, 0x24, 1, 0, 2, 9, 0, 1, 0, 9, 4, 2, 0, 0, 1, 2, 0x20, 0};
+    uint32_t n = 9u;
+    memcpy(syn_cfg, kbd_cfg, 9);
+    memcpy(syn_cfg + n, ac, sizeof ac), n += sizeof ac;
+    memset(syn_cfg + n, 0, 233), syn_cfg[n] = 233, syn_cfg[n + 1] = 0x24, n += 233;
+    memcpy(syn_cfg + n, kbd_cfg + 27, (size_t)kbd_cfg_len - 27u), n += kbd_cfg_len - 27u;   /* (the keyboard's IF1 on) */
+    assert(n == sizeof syn_cfg);
+    syn_cfg[2] = (uint8_t)n, syn_cfg[3] = (uint8_t)(n >> 8), syn_cfg[4] = 3;
+}
+
 static void devices_init(void)
 {
     static const uint8_t stick[] = {9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0,
                                     7, 5, 0x81, 2, 64, 0, 0, 7, 5, 0x02, 2, 64, 0, 0};
     static const uint8_t hub[] = {9, 2, 25, 0, 1, 1, 0, 0xE0, 50, 9, 4, 0, 0, 1, 9, 0, 0, 0,
                                   7, 5, 0x81, 3, 1, 0, 12};
+    static const uint8_t hid[] = {9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0,
+                                  7, 5, 0x81, 3, 8, 0, 10};
     memset(dev, 0, sizeof dev);
     kbd_cfg_len = build_kbd_cfg(kbd_cfg, 1);
     memcpy(stick_cfg, stick, sizeof stick);
@@ -74,6 +99,9 @@ static void devices_init(void)
     dev[KBD] = (dev_t_){.present = 1, .cls = 0, .mps0 = 64, .cfgd = kbd_cfg, .cfglen = kbd_cfg_len};
     dev[HUB] = (dev_t_){.present = 1, .cls = 9, .mps0 = 64, .cfgd = hub_cfg, .cfglen = 25, .ports = 4};
     dev[STICK] = (dev_t_){.present = 1, .cls = 0, .mps0 = 8, .cfgd = stick_cfg, .cfglen = 32};
+    dev[HID] = (dev_t_){.present = 1, .cls = 0, .mps0 = 8, .cfgd = hid, .cfglen = 25};
+    build_syn_cfg();
+    dev[SYN] = (dev_t_){.present = 1, .cls = 0, .mps0 = 64, .cfgd = syn_cfg, .cfglen = sizeof syn_cfg};
     root = -1;
     dflt = 0;
 }
@@ -83,10 +111,18 @@ static uint8_t regs[8][32], common[16], index_reg, rsp[512];
 static uint32_t rsp_len, rsp_pos, ep_cnt[5];
 static void *ep_radr[5];
 static void *ep_tadr[5];
+/* the device's cache RAM, modelled: aligned, but out of the USB DMA's reach (uh_dma_ok); EP1 must never be given it */
+static uint8_t cram[1024] __attribute__((aligned(4)));
+static uint32_t cram_dma;
+#define IN_CRAM(p) ((uintptr_t)(p) >= (uintptr_t)cram && (uintptr_t)(p) < (uintptr_t)cram + sizeof cram)
+#define UH_DMA_RAM(a) (!IN_CRAM(a))
 static uint32_t USB_CON0, line_state;
 static uint8_t bus_dead;                /* nothing answers (cable pulled) */
 static uint8_t ep0_timeout;             /* SETUP stays busy until the driver's deadline */
 static uint32_t slow_until;              /* nothing answers before this many root resets (a device slow after a reset) */
+static uint32_t addr_until;              /* SET_ADDRESS unanswered before this many root resets (an OXI ONE) */
+static uint32_t frames_after;            /* no frames go out until root resets pass this (the FM-1's first reset) */
+static uint32_t slow_port, slow_port_until;   /* the device on hub port slow_port answers nothing before this many port resets */
 static uint8_t devctl_ls;               /* the device is low speed */
 static uint32_t ctl_requests, setup_requests, rx_toggle_clears;
 static uint32_t tx_toggle_clears, off_count;
@@ -97,6 +133,11 @@ static uint8_t pend_addr;
 static uint8_t rx_q[8][64];
 static uint8_t rx_n[8];
 static uint32_t rx_head, rx_tail;
+static uint8_t syn_q[8][64], syn_n[8];  /* the synth's IN packets (two devices) */
+static uint32_t syn_head, syn_tail;
+static uint8_t check_faddr;             /* two devices: FADDR never changes with a transaction outstanding */
+static uint8_t tx_faddr[3];             /* the address an OUT went to (EP1, EP2) */
+static uint32_t nak_timeouts;           /* the model's bulk NAK limits reached */
 
 static dev_t_ *by_addr(uint8_t a)
 {
@@ -128,7 +169,179 @@ static int hub_port_dev(dev_t_ *h, uint32_t port)
     return port >= 1 && port <= h->ports ? (int)h->port_dev[port] - 1 : -1;
 }
 
+#if FELUCCA_USB_HOST_MSC
+/* ------------------------------------------------ the stick's transport --- */
+/* Bulk-only transport over a disk of BOT_BLOCKS blocks: a CBW arrives on bulk OUT; READ(10), READ CAPACITY(10) and
+ * INQUIRY answer on bulk IN, WRITE(10) takes its blocks on bulk OUT, TEST UNIT READY has no data; each ends with a CSW.
+ * An unknown command with data in stalls bulk IN (the host clears the halt, then reads a failed CSW). bot_delay: IN
+ * requests NAKed before the data comes (a stick fetching from its flash). bot_stall_in: the next IN stalls. */
+#define BOT_BLOCKS 64u
+static uint8_t bot_img[BOT_BLOCKS * 512u];
+static uint8_t bot_data[512 * 4];                       /* a command's IN data (READ(10) reads from bot_img instead) */
+static const uint8_t *bot_src;
+static uint8_t *bot_dst;                                /* WRITE(10): where its OUT data goes */
+static uint32_t bot_len, bot_pos, bot_out_left, bot_tag, bot_status, bot_residue;
+static uint8_t bot_phase;                               /* 0 waiting for a CBW, 1 IN data, 2 OUT data, 3 the CSW */
+static uint8_t bot_csw[13];
+static uint32_t bot_cmds, bot_resets, bot_clears, bot_delay, bot_delay_set, bot_in_pkts;
+static uint8_t bot_stall_in, bot_halted_in, bot_halted_out, bot_bad_tag;
+
+static int bot_live(void) { return by_addr(common[0]) == &dev[STICK] && dev[STICK].cfg == 1; }
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+static void bot_csw_make(void)
+{
+    uint32_t t = bot_bad_tag ? bot_tag + 1u : bot_tag;
+    bot_bad_tag = 0;
+    memcpy(bot_csw, "USBS", 4);
+    bot_csw[4] = (uint8_t)t, bot_csw[5] = (uint8_t)(t >> 8), bot_csw[6] = (uint8_t)(t >> 16), bot_csw[7] = (uint8_t)(t >> 24);
+    bot_csw[8] = (uint8_t)bot_residue, bot_csw[9] = (uint8_t)(bot_residue >> 8);
+    bot_csw[10] = bot_csw[11] = 0;
+    bot_csw[12] = (uint8_t)bot_status;
+    bot_phase = 3;
+    bot_src = bot_csw;
+    bot_len = 13;
+    bot_pos = 0;
+}
+
+static void bot_cbw(const uint8_t *b, uint32_t n)
+{
+    uint32_t want, lba, k;
+    const uint8_t *cb = b + 15;
+    assert(n == 31 && !memcmp(b, "USBC", 4));
+    bot_cmds++;
+    bot_tag = (uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24;
+    want = (uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24;
+    bot_status = bot_residue = 0;
+    bot_pos = 0;
+    bot_delay = bot_delay_set;
+    switch (cb[0]) {
+    case 0x28:                                          /* READ(10) */
+    case 0x2A:                                          /* WRITE(10) */
+        lba = be32(cb + 2);
+        k = (uint32_t)cb[7] << 8 | cb[8];
+        assert(want == k * 512u && (cb[0] == 0x28) == !!(b[12] & 0x80u));
+        if (lba + k > BOT_BLOCKS) {
+            bot_status = 1;
+            bot_residue = want;
+            if (cb[0] == 0x28) {                        /* none of the data: bulk IN halted, then a failed CSW */
+                bot_halted_in = 1;
+                bot_csw_make();
+                return;
+            }
+        }
+        if (cb[0] == 0x28) {
+            bot_src = bot_img + lba * 512u;
+            bot_len = want;
+            bot_phase = want ? 1 : 3;
+        } else {
+            bot_dst = bot_status ? 0 : bot_img + lba * 512u;
+            bot_out_left = want;
+            bot_phase = 2;
+        }
+        if (!want)
+            bot_csw_make();
+        return;
+    case 0x25:                                          /* READ CAPACITY(10) */
+        memset(bot_data, 0, 8);
+        bot_data[3] = BOT_BLOCKS - 1u;
+        bot_data[6] = 2;                                /* 512-byte blocks */
+        bot_src = bot_data;
+        bot_len = want < 8u ? want : 8u;
+        bot_residue = want - bot_len;
+        bot_phase = 1;
+        return;
+    case 0x12:                                          /* INQUIRY */
+        memset(bot_data, 0, 36);
+        bot_data[4] = 31;
+        memcpy(bot_data + 8, "TEST    STICK           1.00", 28);
+        bot_src = bot_data;
+        bot_len = want < 36u ? want : 36u;
+        bot_residue = want - bot_len;
+        bot_phase = 1;
+        return;
+    case 0x00:                                          /* TEST UNIT READY */
+        bot_csw_make();
+        return;
+    }
+    bot_status = 1;                                     /* not a command this stick knows */
+    bot_residue = want;
+    if (want && (b[12] & 0x80u))
+        bot_halted_in = 1;                              /* the data the host wants: none, the endpoint halted */
+    bot_csw_make();
+}
+
+static void bot_out(const uint8_t *b, uint32_t n)       /* a bulk OUT packet, ACKed */
+{
+    if (bot_phase == 2) {
+        assert(n <= bot_out_left);
+        if (bot_dst)
+            memcpy(bot_dst, b, n), bot_dst += n;
+        bot_out_left -= n;
+        if (!bot_out_left)
+            bot_csw_make();
+        return;
+    }
+    bot_cbw(b, n);
+}
+
+static void bot_in(void)                                /* an IN request pending on EP1: the next packet, if any */
+{
+    uint32_t n;
+    if (regs[1][20] & 1u || !(regs[1][20] & 0x20u))
+        return;
+    if (bus_dead) {
+        regs[1][20] = 0x04;
+        return;
+    }
+    if (bot_halted_in || bot_stall_in) {
+        bot_stall_in = 0;
+        bot_halted_in = 1;
+        regs[1][20] = 0x40;                             /* RxStall */
+        return;
+    }
+    if (bot_phase != 1 && bot_phase != 3)
+        return;                                         /* nothing owed: NAK */
+    if (bot_delay) {
+        bot_delay--;
+        return;
+    }
+    n = bot_len - bot_pos > 64u ? 64u : bot_len - bot_pos;
+    assert(ep_radr[1]);
+    memcpy(ep_radr[1], bot_src + bot_pos, n);
+    if (n == 64u)
+        memset((uint8_t *)ep_radr[1] + n, 0xDB, 4);     /* (the controller's DMA writes 4 bytes past a full packet) */
+    bot_pos += n;
+    bot_in_pkts++;
+    regs[1][22] = (uint8_t)n;
+    regs[1][23] = 0;
+    regs[1][20] = 1;
+    if (bot_pos >= bot_len) {
+        if (bot_phase == 1)
+            bot_csw_make();
+        else
+            bot_phase = 0;
+    }
+}
+
+static void bot_reset_req(void) { bot_resets++; bot_phase = 0; }
+static void bot_clear(uint16_t ep)
+{
+    bot_clears++;
+    if (ep & 0x80u)
+        bot_halted_in = 0;
+    else
+        bot_halted_out = 0;
+}
+#endif
+
 /* a SETUP packet to `d`: fill rsp, return 1 if answered, 0 if stalled */
+/* 0: d is the slow device behind its hub port and that port has not been reset often enough yet */
+static int answer_slow_port(const dev_t_ *d)
+{
+    return !slow_port || dev[HUB].port_dev[slow_port] != (uint8_t)(d - dev + 1) || port_resets[slow_port] >= slow_port_until;
+}
+
 static int answer(dev_t_ *d, const uint8_t *s)
 {
     uint8_t rt = s[0], rq = s[1];
@@ -150,10 +363,11 @@ static int answer(dev_t_ *d, const uint8_t *s)
             static const uint8_t langs[4] = {4, 3, 0x09, 0x04};
             memcpy(rsp, langs, 4);
             n = 4;
-        } else if ((val & 0xFFu) == 2 && idx == 0x0409 && d == &dev[KBD]) {
-            for (i = 0; str_product[i]; i++) {
-                rsp[2 + 2 * i] = (uint8_t)str_product[i];
-                rsp[3 + 2 * i] = str_product[i] == '\x01' ? 0x20 : 0;   /* (\x01: a non-ASCII character, U+2001) */
+        } else if ((val & 0xFFu) == 2 && idx == 0x0409 && (d == &dev[KBD] || d == &dev[SYN])) {
+            const char *str = d == &dev[SYN] ? "Test Synth" : str_product;
+            for (i = 0; str[i]; i++) {
+                rsp[2 + 2 * i] = (uint8_t)str[i];
+                rsp[3 + 2 * i] = str[i] == '\x01' ? 0x20 : 0;   /* (\x01: a non-ASCII character, U+2001) */
             }
             rsp[0] = (uint8_t)(2 + 2 * i);
             rsp[1] = 3;
@@ -162,6 +376,12 @@ static int answer(dev_t_ *d, const uint8_t *s)
         } else {
             return 0;
         }
+#if FELUCCA_USB_HOST_MSC
+    } else if (rt == 0x21 && rq == 0xFF && d == &dev[STICK]) {   /* BULK-ONLY MASS STORAGE RESET */
+        bot_reset_req();
+    } else if (rt == 0x02 && rq == 1 && val == 0 && d == &dev[STICK]) {   /* CLEAR_FEATURE(ENDPOINT_HALT) */
+        bot_clear(idx);
+#endif
     } else if (rt == 0xA0 && rq == 6 && val == 0x2900 && d->ports) {
         uint8_t hd[9] = {9, 0x29, d->ports, 0, 0, 10, 0, 0, 0xFF};
         memcpy(rsp, hd, 9);
@@ -177,8 +397,11 @@ static int answer(dev_t_ *d, const uint8_t *s)
         d->seen_set_if++;
     } else if (rt == 0x23 && rq == 3 && d->ports) {
         int c = hub_port_dev(d, idx);
-        if (val == 8)
+        if (val == 8) {
+            if (!d->port_pow[idx] && c >= 0)
+                d->port_chg[idx] |= 1u;                 /* powered with a device on it: C_PORT_CONNECTION */
             d->port_pow[idx] = 1;
+        }
         if (val == 4 && d->port_pow[idx]) {
             port_resets[idx]++;
             d->port_en[idx] = 1;
@@ -209,25 +432,46 @@ static int answer(dev_t_ *d, const uint8_t *s)
     return 1;
 }
 
-static void deliver_rx(void)            /* an IN request is pending on EP1 and the keyboard has something */
+static void deliver_rx_ep(uint32_t ep)   /* an IN request is pending on EP1 / EP2 and the addressed device has something */
 {
     dev_t_ *d;
-    if (regs[1][20] & 1u || !(regs[1][20] & 0x20u))
+    uint8_t (*q)[64], *qn;
+    uint32_t *head, *tail;
+    if (regs[ep][20] & 1u || !(regs[ep][20] & 0x20u))
         return;
     if (bus_dead) {
-        regs[1][20] = 0x04;
+        regs[ep][20] = 0x04;
         return;
     }
     d = by_addr(common[0]);
-    if (!d || d != &dev[KBD] || rx_head == rx_tail)
+#if FELUCCA_USB_HOST_MSC
+    if (ep == 1 && bot_live()) {
+        bot_in();
         return;
-    assert(ep_radr[1]);                                 /* the host code gave EP1 its buffer */
-    memcpy(ep_radr[1], rx_q[rx_tail % 8], rx_n[rx_tail % 8]);
-    regs[1][22] = rx_n[rx_tail % 8];
-    regs[1][23] = 0;
-    rx_tail++;
-    regs[1][20] = 1;
+    }
+#endif
+    if (d == &dev[KBD]) {
+        q = rx_q; qn = rx_n; head = &rx_head; tail = &rx_tail;
+    } else if (d == &dev[SYN]) {
+        q = syn_q; qn = syn_n; head = &syn_head; tail = &syn_tail;
+    } else {
+        return;
+    }
+    if (*head == *tail) {
+        if ((regs[ep][26] >> 4) == 2u && regs[ep][27]) {   /* bulk with a NAK limit: the request ends (ReqPkt stays) */
+            regs[ep][20] = 0x28;
+            nak_timeouts++;
+        }
+        return;
+    }
+    assert(ep_radr[ep]);                                /* the host code gave the endpoint its buffer */
+    memcpy(ep_radr[ep], q[*tail % 8], qn[*tail % 8]);
+    regs[ep][22] = qn[*tail % 8];
+    regs[ep][23] = 0;
+    (*tail)++;
+    regs[ep][20] = 1;
 }
+static void deliver_rx(void) { deliver_rx_ep(1); }
 
 static int csr0_rx_kept;                                /* EP0 as the device's: writing 0 clears SentStall only */
 static void mock_write(uint32_t r, uint32_t v)
@@ -240,6 +484,11 @@ static void mock_write(uint32_t r, uint32_t v)
         bus_reset();
         common[r] = (uint8_t)v;
     } else if (r < 16) {
+        if (r == 0 && check_faddr && v != common[0]) {   /* nothing outstanding on either MIDI endpoint */
+            uint32_t k;
+            for (k = 1; k <= 2u; k++)
+                assert(!(regs[k][17] & 1u) && ((regs[k][20] & 0x21u) != 0x20u));
+        }
         common[r] = (uint8_t)v;
     } else if (index_reg == 0 && r == 17 && ep_radr[0]) { /* EP0 CSR, host (the host code gave EP0 its buffer) */
         dev_t_ *d = by_addr(common[0]);
@@ -249,7 +498,8 @@ static void mock_write(uint32_t r, uint32_t v)
             memcpy(s, ep_radr[0], 8);
             if (ep0_timeout)
                 regs[0][17] = 2;
-            else if (bus_dead || !d || root_resets < slow_until || !answer(d, s))
+            else if (bus_dead || !d || root_resets < slow_until || (s[1] == 5u && root_resets < addr_until) ||
+                     !answer_slow_port(d) || !answer(d, s))
                 regs[0][17] = 0x10;                     /* no answer */
             else
                 regs[0][17] = 0;
@@ -276,20 +526,36 @@ static void mock_write(uint32_t r, uint32_t v)
         } else {
             regs[0][17] = (uint8_t)v;
         }
-    } else if (index_reg == 1 && r == 17) {
+    } else if ((index_reg == 1 || index_reg == 2) && r == 17) {
         if (v & 0x40u) tx_toggle_clears++;
-        regs[1][17] = v & 1u ? 3u : 0u;               /* TXPKTRDY/FIFONotEmpty until an explicit ACK */
-    } else if (index_reg == 1 && r == 20) {
+        if (v & 1u) tx_faddr[index_reg] = common[0];
+#if FELUCCA_USB_HOST_MSC
+        if (index_reg == 1 && (v & 1u) && bot_live()) {   /* a bulk OUT packet to the stick: taken at once */
+            if (bus_dead) {
+                regs[1][17] = 3u;                       /* nobody ACKs it */
+                return;
+            }
+            if (bot_halted_out) {
+                regs[1][17] = 0x20u;                    /* RxStall */
+                return;
+            }
+            bot_out(ep_tadr[1], ep_cnt[1]);
+            regs[1][17] = 0;
+            return;
+        }
+#endif
+        regs[index_reg][17] = v & 1u ? 3u : 0u;       /* TXPKTRDY/FIFONotEmpty until an explicit ACK */
+    } else if ((index_reg == 1 || index_reg == 2) && r == 20) {
         if (v == 0x20) {
-            regs[1][20] = 0x20;
-            deliver_rx();
+            regs[index_reg][20] = 0x20;
+            deliver_rx_ep(index_reg);
         } else if (v == 0x10) {
-            regs[1][20] &= (uint8_t)~1u;
+            regs[index_reg][20] &= (uint8_t)~1u;
         } else if (v == 0x80) {
             rx_toggle_clears++;                         /* ClrDataTog with nothing else */
-            regs[1][20] = 0;
+            regs[index_reg][20] = 0;
         } else {
-            regs[1][20] = (uint8_t)v;
+            regs[index_reg][20] = (uint8_t)v;
         }
     } else {
         regs[index_reg][r] = (uint8_t)v;
@@ -297,17 +563,26 @@ static void mock_write(uint32_t r, uint32_t v)
 }
 static uint8_t last_read;
 static void mock_rd(uint32_t r) { last_read = (uint8_t)r; }
+static void deliver_rx(void);
 static uint32_t mock_dt(void)
 {
     uint32_t r = last_read;
+#if FELUCCA_USB_HOST_MSC
+    if (index_reg == 1 && r == 20 && bot_live())
+        deliver_rx();                                   /* (the stick answers a request the host is still making) */
+#endif
     if (r == 15)
         return devctl_ls ? 0x20u : 0x40u;
+    if (r == 12 || r == 13) {                           /* FRAME1, FRAME2: on by one a read once frames go out */
+        static uint32_t frame_n;
+        return root_resets > frames_after && r == 12 ? (uint8_t)++frame_n : 0u;
+    }
     return r < 16 ? common[r] : regs[index_reg][r];
 }
 static void mock_enable(uint32_t eps) { (void)eps; }
-static void mock_txbuf(uint32_t ep, void *p) { ep_tadr[ep] = p; }
-static void mock_rxbuf(uint32_t ep, void *p) { ep_radr[ep] = p; }
-static void mock_send(uint32_t ep, void *p, uint32_t n) { ep_tadr[ep] = p; ep_cnt[ep] = n; }
+static void mock_txbuf(uint32_t ep, void *p) { cram_dma += IN_CRAM(p); ep_tadr[ep] = p; }
+static void mock_rxbuf(uint32_t ep, void *p) { cram_dma += IN_CRAM(p); ep_radr[ep] = p; }
+static void mock_send(uint32_t ep, void *p, uint32_t n) { cram_dma += IN_CRAM(p); ep_tadr[ep] = p; ep_cnt[ep] = n; }
 static void mock_ep0_send(void *p, uint32_t n) { mock_send(0, p, n); }
 static void mock_ep0_buf(void *p) { ep_radr[0] = p; }
 static void mock_nop(void) {}
@@ -339,7 +614,9 @@ static void fm1_delay_ms(uint32_t ms) { (void)ms; }
 #define fm1_usb_host_attach mock_host_attach
 #define fm1_usb_line mock_line
 #define fm1_usb_sof_take mock_zero
-#define fm1_wdt_feed() (fm1_ms++)                       /* the host code's waits run on this clock */
+static uint8_t isr_in_waits;            /* two devices: TIMER5 runs while the main loop waits (uh_hold) */
+static void test_isr_tick(void);
+#define fm1_wdt_feed() (fm1_ms++, isr_in_waits ? test_isr_tick() : (void)0)   /* the host code's waits run on this clock */
 #define RING_PUBLISH() ((void)0)
 #ifndef TEST_UAC
 #define TEST_UAC 0
@@ -375,6 +652,8 @@ static uint32_t sx_seen_n;
 const char *test_serial_fn(void) { return "0123456789ABCDEF"; }   /* FELUCCA_USB_SERIAL_FN: this device's serial number */
 #define FELUCCA_USB_SERIAL_FN test_serial_fn
 #endif
+static uint32_t irq_save(void) { return 0; }           /* (the firmware's fm1_flash_access.h: nothing to hold off here) */
+static void irq_restore(uint32_t f) { (void)f; }
 #include "../chip/usb.c"
 
 /* ------------------------------------------- the device's descriptors --- */
@@ -655,11 +934,14 @@ static void connect(int which)
     devices_init();
     root = which;
     bus_dead = devctl_ls = ep0_timeout = 0;
-    slow_until = 0;
+    slow_until = addr_until = frames_after = 0;
     memset(common, 0, sizeof common);
     memset(regs, 0, sizeof regs);
     dflt = 0;
     rx_head = rx_tail = 0;
+    syn_head = syn_tail = 0;
+    check_faddr = isr_in_waits = 0;
+    nak_timeouts = 0;
     mi_r = mi_w = 0;
     mo_r = mo_w = 0;
     wire_n = 0;
@@ -667,11 +949,11 @@ static void connect(int which)
     memset(port_resets, 0, sizeof port_resets);
     midi_in_overflow = 0;
     if (which == HUB) {
-        dev[HUB].port_dev[1] = STICK + 1;               /* port 1: a mass-storage stick, port 3: the keyboard */
+        dev[HUB].port_dev[1] = UNSUP + 1;               /* port 1: a device the host does not run, port 3: the keyboard */
         dev[HUB].port_dev[3] = KBD + 1;
     }
     line_state = 2;
-    uh.pkts = uh.events = 0;
+    uh_d[0].pkts = uh_d[0].events = 0;
 }
 
 static void host_on(void)
@@ -742,10 +1024,10 @@ static void test_keyboard(int via_hub)
     assert(enumerate());
     assert(uh.run && uh.msg == UH_MSG_MIDI);
     uh.msg = 0;
-    assert(dev[KBD].cfg == 1 && dev[KBD].addr == uh.dev && dev[KBD].addr != 0);
+    assert(dev[KBD].cfg == 1 && dev[KBD].addr == uh_d[0].dev && dev[KBD].addr != 0);
     if (via_hub) {
         assert(dev[HUB].cfg == 1 && dev[HUB].addr == 1);
-        assert(dev[STICK].addr != 0 && dev[STICK].addr != dev[KBD].addr);   /* the stick was addressed, then passed over */
+        assert(dev[UNSUP].addr != 0 && dev[UNSUP].addr != dev[KBD].addr);   /* port 1's device: addressed, passed over */
         assert(dev[KBD].addr == 4);                    /* stable address per hub port */
     } else {
         assert(dev[KBD].addr == 1);
@@ -764,7 +1046,7 @@ static void test_keyboard(int via_hub)
     assert(midi_in_q[mi_r % MQ] == 0x643C9009u && midi_in_source[mi_r % MQ] == 1);
     assert(midi_in_q[(mi_r + 1) % MQ] == 0x0000F80Fu);
     assert(midi_in_q[(mi_r + 2) % MQ] == 0x7F409109u);  /* the cable bits are gone */
-    assert(uh.pkts == 4 && uh.events == 3);
+    assert(uh_d[0].pkts == 4 && uh_d[0].events == 3);
 
     /* a full ring holds the packet back instead of overflowing */
     mi_r = mi_w = 0;
@@ -815,6 +1097,7 @@ static void test_keyboard(int via_hub)
            via_hub ? "behind a hub" : "direct");
 }
 
+#if FELUCCA_USB_HOST_RAW
 static void test_raw(void)
 {
     uint32_t p = 0;
@@ -839,15 +1122,15 @@ static void test_raw(void)
     assert(!usb_host_rx(&p));
 
     /* a ring with less than 16 free holds the packet in the endpoint; the reader makes room, the packet arrives */
-    uh_raw_r = 0;
-    uh_raw_w = UH_RAW_N - 10u;
+    uh_d[0].raw_r = 0;
+    uh_d[0].raw_w = UH_RAW_N - 10u;
     push_packet(0x643C9009u);
     poll_n(4);
-    assert(uh_raw_w == UH_RAW_N - 10u);
-    uh_raw_r = uh_raw_w;
+    assert(uh_d[0].raw_w == UH_RAW_N - 10u);
+    uh_d[0].raw_r = uh_d[0].raw_w;
     poll_n(2);
-    assert(uh_raw_w == uh_raw_r + 1u);
-    uh_raw_r = uh_raw_w;
+    assert(uh_d[0].raw_w == uh_d[0].raw_r + 1u);
+    uh_d[0].raw_r = uh_d[0].raw_w;
 
     /* off again: what waits is dropped, the MIDI input as before */
     push_packet(0x643C9009u);
@@ -869,14 +1152,15 @@ static void test_raw(void)
     usb.up = 0;
     puts("USB host: raw input: every packet, padding left out, back-pressure, off again: OK");
 }
+#endif
 
 static void test_no_midi(void)
 {
-    connect(STICK);
+    connect(UNSUP);
     host_on();
     assert(!enumerate());
     assert(uh.msg == UH_MSG_NOMIDI);                    /* said once, then quiet */
-    assert(root_resets == 1 && host_attaches == 1 && dev[STICK].seen_probe == 1);
+    assert(root_resets == 1 && host_attaches == 1 && dev[UNSUP].seen_probe == 1);
     uh.msg = 0;
     {
         int k;
@@ -886,7 +1170,7 @@ static void test_no_midi(void)
         }
     }
     assert(uh.msg == 0 && !uh.run);
-    assert(root_resets == 1 && host_attaches == 1 && dev[STICK].seen_probe == 1);
+    assert(root_resets == 1 && host_attaches == 1 && dev[UNSUP].seen_probe == 1);
     /* A real root unplug rearms detection, even after an unsupported device. */
     line_state = 0;
     for (int k = 0; k < 5; k++) { fm1_ms += 20; usb_host_task(fm1_ms); }
@@ -911,13 +1195,13 @@ static void test_no_midi(void)
     usb_host_switch(0);
     usb_host_task(fm1_ms);
     uh.msg = 0;
-    puts("USB host: a stick without MIDI, a low-speed device: reported, no endpoint started: OK");
+    puts("USB host: a device the host does not run, a low-speed device: reported, no endpoint started: OK");
 }
 
 /* Idle hub polls may use EP0, but must never reset/reconfigure devices or enter any timed waits. */
 static void idle_hub(int ticks)
 {
-    uint32_t resets = root_resets, attaches = host_attaches, probes = dev[STICK].seen_probe;
+    uint32_t resets = root_resets, attaches = host_attaches, probes = dev[UNSUP].seen_probe;
     uint32_t configs = dev[HUB].seen_set_cfg;
     uint32_t ports[8];
     memcpy(ports, port_resets, sizeof ports);
@@ -927,7 +1211,7 @@ static void idle_hub(int ticks)
         usb_host_task(now);
         assert(fm1_ms == now && !uh.run && !uh.msg);
     }
-    assert(root_resets == resets && host_attaches == attaches && dev[STICK].seen_probe == probes);
+    assert(root_resets == resets && host_attaches == attaches && dev[UNSUP].seen_probe == probes);
     assert(!memcmp(ports, port_resets, sizeof ports));
     assert(dev[HUB].cfg == 1 && dev[HUB].seen_set_cfg == configs);
 }
@@ -940,15 +1224,15 @@ static void test_idle_hub(int with_stick)
     host_on();
     assert(!enumerate() && uh.msg == UH_MSG_NOMIDI);
     assert(root_resets == 1 && host_attaches == 1);
-    assert(dev[STICK].seen_probe == (uint32_t)with_stick);
+    assert(dev[UNSUP].seen_probe == (uint32_t)with_stick);
     uh.msg = 0;
     idle_hub(3000);                                    /* one minute: no reset, power-good or reset waits */
 
     /* An unsupported downstream attachment is tried once, and its change is acknowledged. */
-    dev[HUB].port_dev[1] = STICK + 1;
+    dev[HUB].port_dev[1] = UNSUP + 1;
     dev[HUB].port_chg[1] |= 1;
-    uint32_t probes = dev[STICK].seen_probe;
-    assert(!enumerate() && dev[STICK].seen_probe == probes + 1 && !dev[HUB].port_chg[1]);
+    uint32_t probes = dev[UNSUP].seen_probe;
+    assert(!enumerate() && dev[UNSUP].seen_probe == probes + 1 && !dev[HUB].port_chg[1]);
     idle_hub(600);
     dev[HUB].port_dev[1] = 0;
     dev[HUB].port_en[1] = 0;
@@ -965,13 +1249,32 @@ static void test_idle_hub(int with_stick)
     assert(dev[KBD].addr == 4 && port_resets[3] == 1 && !dev[HUB].port_chg[3]);
     usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
     printf("USB host: idle hub %s: no repeated resets/waits, downstream hot-plug: OK\n",
-           with_stick ? "with a stick" : "empty");
+           with_stick ? "with a device it does not run" : "empty");
+}
+
+/* behind a hub: the keyboard on port 2 answers nothing until its port's third reset (the Digitone II behind a powered hub,
+ * 2026-12-04: one 20 ms recovery and no second try left it unseen): found, its port reset three times */
+static void test_slow_hub_device(void)
+{
+    uint32_t r0;
+    connect(HUB);
+    dev[HUB].port_dev[1] = 0;
+    dev[HUB].port_dev[2] = KBD + 1;
+    r0 = port_resets[2];
+    slow_port = 2, slow_port_until = r0 + 3u;
+    host_on();
+    assert(enumerate() && uh_d[0].run && port_resets[2] == r0 + 3u);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    slow_port = slow_port_until = 0;
+    dev[HUB].port_dev[2] = 0;
+    printf("USB host: a device behind a hub answering after its port's third reset: found: OK\n");
 }
 
 /* a device that answers nothing until the third reset (its recovery 400 ms: an Elektron Digitone II, NO MIDI 1 -1 before):
  * enumerated, the resets stopped there */
 static void test_slow_device(void)
 {
+    test_slow_hub_device();
     connect(KBD);
     slow_until = 3;
     host_on();
@@ -980,6 +1283,30 @@ static void test_slow_device(void)
     usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
     slow_until = 0;
     printf("USB host: a device answering after the third root reset (400 ms): found: OK\n");
+}
+
+/* an OXI ONE: its device descriptor answered, then not SET_ADDRESS until a reset: reset, asked again, found */
+static void test_addr_after_reset(void)
+{
+    connect(KBD);
+    addr_until = 2;
+    host_on();
+    int e = enumerate();
+    assert(e && uh.msg == UH_MSG_MIDI && root_resets == 2 && dev[KBD].addr == 1);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    printf("USB host: a device answering SET_ADDRESS only after a reset: reset, found: OK\n");
+}
+
+/* no frames after the first root reset (seen on the FM-1, flutter's tests): nothing asked, reset again, found */
+static void test_no_frames(void)
+{
+    connect(KBD);
+    frames_after = 1;
+    host_on();
+    int e = enumerate();
+    assert(e && uh.msg == UH_MSG_MIDI && root_resets == 2);   /* (asked after the first, it would answer there) */
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    printf("USB host: no frames after the first reset: reset again before asking, found: OK\n");
 }
 
 static void test_failed_probe(void)
@@ -1018,7 +1345,7 @@ static void test_hub_synth_unplug(void)
     connect(HUB);
     memcpy(kbd_cfg, synth, sizeof synth);
     dev[KBD].cfglen = sizeof synth;
-    host_on(); assert(enumerate() && !uh.in_ep && uh.out_mps);
+    host_on(); assert(enumerate() && !uh_d[0].in_ep && uh_d[0].out_mps);
     assert(midi_out_try(0x643c9009u)); usb_poll();
     dev[HUB].port_dev[3] = 0;
     dev[HUB].port_en[3] = 0;
@@ -1036,7 +1363,7 @@ static void test_hub_synth_unplug(void)
     dev[KBD].present = 1;
     dev[HUB].port_dev[3] = KBD + 1;
     dev[HUB].port_chg[3] |= 1;
-    assert(enumerate() && !uh.in_ep && uh.out_mps && uh.msg == UH_MSG_MIDI);
+    assert(enumerate() && !uh_d[0].in_ep && uh_d[0].out_mps && uh.msg == UH_MSG_MIDI);
     assert(root_resets == 2 && host_attaches == 2 && dev[KBD].addr == 4);
     usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
     puts("USB host: unplugged OUT-only synth leaves hub idle without retry resets; replug works: OK");
@@ -1078,7 +1405,7 @@ static void ack_tx(void)
 {
     const uint8_t *p = ep_tadr[1];
     assert(regs[1][17] & 1u);
-    assert(ep_cnt[1] && ep_cnt[1] <= uh.out_mps && !(ep_cnt[1] & 3u));
+    assert(ep_cnt[1] && ep_cnt[1] <= uh_d[0].out_mps && !(ep_cnt[1] & 3u));
     for (uint32_t i = 0; i < ep_cnt[1]; i += 4u) {
         assert(wire_n < sizeof wire / sizeof wire[0]);
         wire[wire_n++] = (uint32_t)p[i] | (uint32_t)p[i+1] << 8 | (uint32_t)p[i+2] << 16 | (uint32_t)p[i+3] << 24;
@@ -1107,7 +1434,7 @@ static void test_host_output(int via_hub)
         assert(midi_out_try(0x09u | (0x90u | (i & 15u)) << 8 | i << 16 | 93u << 24));
     assert(!midi_out_try(0x003c8008u));               /* full: releases remain CPU0's responsibility */
     usb_poll();
-    assert(uh.tx_count == 16 && mo_r == first && ep_cnt[1] == 64);
+    assert(uh_d[0].tx_count == 16 && mo_r == first && ep_cnt[1] == 64);
     uint8_t pending[64]; memcpy(pending, ep_tadr[1], 64);
     push_packet(0x643c9009u); poll_n(8);                /* input continues while output is busy */
     assert(mi_w == 1 && mo_r == first && !memcmp(pending, ep_tadr[1], 64));
@@ -1116,7 +1443,7 @@ static void test_host_output(int via_hub)
     regs[1][17] = 0x04; usb_poll();                    /* transient bus error: same packet/toggle */
     assert(mo_r == first && !memcmp(pending, ep_tadr[1], 64) && tx_toggle_clears == toggles);
     while (mo_r != mo_w) { ack_tx(); usb_poll(); }
-    assert(wire_n == MQ && !uh.tx_count);
+    assert(wire_n == MQ && !uh_d[0].tx_count);
     for (uint32_t i = 0; i < MQ; i++)
         assert(wire[i] == (0x09u | (0x90u | (i & 15u)) << 8 | i << 16 | 93u << 24));
     /* Ring wrap and short packets preserve release/controller order. */
@@ -1126,7 +1453,7 @@ static void test_host_output(int via_hub)
     /* A stall discards old queued note-ons and requests cleanup, then re-enumerates. */
     assert(midi_out_try(0x643c9009u)); usb_poll(); regs[1][17] = 0x20; usb_poll();
     assert(uh.fault && !uh.run && !midi_out_try(0x643d9009u)); recover_host();
-    assert(mo_r == mo_w && !uh.tx_count);
+    assert(mo_r == mo_w && !uh_d[0].tx_count);
     /* Persistent errors and an unresponsive/NAKing output have bounded recovery. */
     assert(midi_out_try(0x643c9009u)); usb_poll();
     for (uint32_t i = 0; i < UH_MAX_ERRORS; i++) { regs[1][17] = 4; usb_poll(); }
@@ -1175,12 +1502,12 @@ static void test_endpoint_selection(void)
     }
     /* A receive-only controller rejects output; an output-only synth is still enumerated. */
     connect(KBD); kbd_cfg_len = build_kbd_cfg(kbd_cfg, 0);
-    host_on(); assert(enumerate() && uh.in_ep && !uh.out_mps && !midi_out_try(0x643c9009u));
+    host_on(); assert(enumerate() && uh_d[0].in_ep && !uh_d[0].out_mps && !midi_out_try(0x643c9009u));
     usb_host_switch(0); usb_host_task(fm1_ms);
     connect(KBD);
     kbd_cfg_len = 25; memcpy(kbd_cfg, d, 25); kbd_cfg[14] = 1;
     kbd_cfg[2] = 25;
-    host_on(); assert(enumerate() && !uh.in_ep && uh.out_mps == 8 && dev[KBD].alt == 1);
+    host_on(); assert(enumerate() && !uh_d[0].in_ep && uh_d[0].out_mps == 8 && dev[KBD].alt == 1);
     for (uint32_t i = 0; i < 3; i++) assert(midi_out_try(0x643c9009u + (i << 16)));
     usb_poll(); assert(ep_cnt[1] == 8); ack_tx(); usb_poll();
     assert(ep_cnt[1] == 4); ack_tx(); usb_poll(); assert(wire_n == 3 && mo_r == mo_w);
@@ -1235,19 +1562,343 @@ static void test_mode_lifecycle(void)
     puts("USB host: mode API, audio/CDC stop, link generation, retry exclusion and detach: OK");
 }
 
+#if FELUCCA_USB_HOST_MSC
+/* ---------------------------------------------- the mass-storage class --- */
+static uint32_t t_tag;
+/* a SCSI command the way a caller of usb_msc_* sends it: CBW, data (in or out), CSW. Its status (0 good), or < 0 */
+static int t_scsi(const uint8_t *cb, uint32_t cblen, void *buf, uint32_t len, int in)
+{
+    uint8_t cbw[31] = {'U', 'S', 'B', 'C'}, csw[13];
+    int r;
+    t_tag++;
+    cbw[4] = (uint8_t)t_tag, cbw[5] = (uint8_t)(t_tag >> 8);
+    cbw[8] = (uint8_t)len, cbw[9] = (uint8_t)(len >> 8), cbw[10] = (uint8_t)(len >> 16);
+    cbw[12] = in ? 0x80u : 0;
+    cbw[14] = (uint8_t)cblen;
+    memcpy(cbw + 15, cb, cblen);
+    if ((r = usb_msc_out(cbw, 31)) < 0)
+        return r;
+    if (len) {
+        r = in ? usb_msc_rx(buf, len, 500) : usb_msc_out(buf, len);
+        if (r == USB_MSC_STALL) {
+            assert(usb_msc_clear(in) == 0);
+        } else if (r < 0) {
+            return r;
+        } else if (in) {
+            assert((uint32_t)r == len);
+        }
+    }
+    if ((r = usb_msc_rx(csw, 13, 500)) < 0)
+        return r;
+    assert(r == 13 && !memcmp(csw, "USBS", 4));
+    assert(((uint32_t)csw[4] | (uint32_t)csw[5] << 8) == t_tag);
+    return csw[12];
+}
+static int t_rw(uint8_t op, uint32_t lba, uint32_t k, void *buf)
+{
+    uint8_t cb[10] = {op, 0, (uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba, 0,
+                      (uint8_t)(k >> 8), (uint8_t)k, 0};
+    return t_scsi(cb, 10, buf, k * 512u, op == 0x28);
+}
+
+static void stick_up(int via_hub)
+{
+    connect(via_hub ? HUB : STICK);
+    if (via_hub)
+        dev[HUB].port_dev[1] = 0, dev[HUB].port_dev[2] = STICK + 1, dev[HUB].port_dev[3] = 0;
+    bot_phase = 0;
+    bot_cmds = bot_resets = bot_clears = bot_delay_set = 0;
+    bot_stall_in = bot_halted_in = bot_halted_out = 0;
+    host_on();
+    assert(enumerate() && uh.msg == UH_MSG_MSC && uh.msc && usb_msc_ready());
+    uh.msg = 0;
+}
+
+#if !FELUCCA_USB_HOST_MIDI || !FELUCCA_USB_HOST_HUB
+/* a drive-only host (no MIDI devices, no hubs): a keyboard and a hub are left alone, unconfigured; the stick still
+ * starts afterwards */
+static void test_drive_only(void)
+{
+    connect(KBD);
+    host_on();
+    assert(!enumerate() && !uh.run && !uh.msc && dev[KBD].cfg == 0);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    connect(HUB);
+    host_on();
+    assert(!enumerate() && !uh.run && dev[HUB].cfg == 0);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+    stick_up(0);
+    usb_host_switch(0); usb_host_task(fm1_ms); uh.msg = 0;
+}
+#endif
+
+static void test_msc_parse(void)
+{
+    static const uint8_t two[] = {9, 2, 48, 0, 1, 1, 0, 0x80, 50,
+                                  9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 10,
+                                  9, 4, 1, 0, 2, 8, 6, 0x50, 0,
+                                  7, 5, 0x82, 2, 64, 0, 0, 7, 5, 0x03, 2, 64, 0, 0};
+    uh_msc_t m;
+    uint8_t d[32];
+    assert(uh_parse_msc(stick_cfg, 32, &m) && m.cfg == 1 && m.iface == 0 && m.in_ep == 1 && m.out_ep == 2);
+    assert(uh_parse_msc(two, sizeof two, &m) && m.iface == 1 && m.in_ep == 2 && m.out_ep == 3);
+    assert(!uh_parse_msc(kbd_cfg, kbd_cfg_len, &m) && !uh_parse_msc(hub_cfg, 25, &m));
+    memcpy(d, stick_cfg, 32), d[22] = 8;                /* a bulk endpoint of 8 bytes */
+    assert(!uh_parse_msc(d, 32, &m));
+    memcpy(d, stick_cfg, 32), d[15] = 2;                /* another command set */
+    assert(!uh_parse_msc(d, 32, &m));
+    memcpy(d, stick_cfg, 32), d[16] = 0x62;             /* UAS */
+    assert(!uh_parse_msc(d, 32, &m));
+    memcpy(d, stick_cfg, 32), d[28] = 3;                /* the OUT endpoint interrupt */
+    assert(!uh_parse_msc(d, 32, &m));
+    assert(!uh_parse_msc(stick_cfg, 23, &m));           /* cut before the OUT endpoint: half a pair */
+    memcpy(d, stick_cfg, 32), d[18] = 0;                /* a zero-length descriptor ends the walk */
+    assert(!uh_parse_msc(d, 32, &m));
+    memcpy(d, stick_cfg, 32), d[25] = 40;               /* one that runs past the buffer */
+    assert(!uh_parse_msc(d, 32, &m));
+    puts("USB host: mass-storage descriptor walk: OK");
+}
+
+static void test_msc(int via_hub)
+{
+    static uint8_t w[3 * 512] __attribute__((aligned(4))), r[3 * 512 + 4] __attribute__((aligned(4)));
+    uint8_t cap[8], inq[36], cb[10] = {0};
+    uint32_t i, done, gen;
+    int n;
+    stick_up(via_hub);
+    assert(dev[STICK].cfg == 1 && !uh_d[0].in_ep && !uh_d[0].out_mps);   /* no MIDI endpoint in this session */
+    assert(regs[1][26] == (2 << 4 | 1) && regs[1][24] == (2 << 4 | 2));   /* RXTYPE / TXTYPE: bulk, EP1 / EP2 */
+    cb[0] = 0x25;                                       /* READ CAPACITY(10) */
+    assert(t_scsi(cb, 10, cap, 8, 1) == 0 && cap[3] == BOT_BLOCKS - 1u && cap[6] == 2);
+    cb[0] = 0x12, cb[4] = 36;                           /* INQUIRY */
+    assert(t_scsi(cb, 6, inq, 36, 1) == 0 && !memcmp(inq + 8, "TEST", 4));
+    cb[0] = 0, cb[4] = 0;                               /* TEST UNIT READY */
+    assert(t_scsi(cb, 6, 0, 0, 1) == 0);
+    /* WRITE(10) then READ(10): the blocks land in the disk and come back, into an aligned buffer (by DMA) and into
+     * one that is not (through uh_rx) */
+    for (i = 0; i < sizeof w; i++)
+        w[i] = (uint8_t)(i * 7u + 3u);
+    assert(t_rw(0x2A, 5, 3, w) == 0 && !memcmp(bot_img + 5 * 512, w, sizeof w));
+    assert(t_rw(0x28, 5, 3, r) == 0 && !memcmp(r, w, sizeof w));
+    memset(r, 0, sizeof r);
+    assert(t_rw(0x28, 5, 3, r + 1) == 0 && !memcmp(r + 1, w, sizeof w));
+    assert(t_rw(0x28, BOT_BLOCKS - 1u, 2, r) == 1); /* past the end: a failed CSW */
+    /* a buffer in cache RAM (aligned, out of the DMA's reach): written from and read into through the bounce buffers,
+     * the controller never given it (on the FM-1 a bus error: the crash of 2026-12-11) */
+    memcpy(cram, w, sizeof cram);
+    assert(t_rw(0x2A, 9, 2, cram) == 0 && !memcmp(bot_img + 9 * 512, w, sizeof cram));
+    memset(cram, 0, sizeof cram);
+    assert(t_rw(0x28, 9, 2, cram) == 0 && !memcmp(cram, w, sizeof cram));
+    assert(cram_dma == 0);
+    /* nothing past the buffer's end is written, though the DMA writes past a full packet: the last one goes through uh_rx
+     * (LOOM-8 SD 2026-12-12: the pump's reads into 8 KB of its pool damaged the sample data after them, clicks) */
+    {
+        static uint8_t g[3 * 512 + 8] __attribute__((aligned(4)));
+        memset(g, 0x5A, sizeof g);
+        assert(t_rw(0x28, 5, 3, g) == 0 && !memcmp(g, w, 3 * 512));
+        for (i = 0; i < 8; i++)
+            assert(g[3 * 512 + i] == 0x5A);
+    }
+    /* a slow stick: the request stays pending and the caller is not held */
+    bot_delay_set = 5;
+    cb[0] = 0x28, cb[8] = 1;
+    {
+        uint8_t cbw[31] = {'U', 'S', 'B', 'C', 0x77, 0, 0, 0, 0, 2, 0, 0, 0x80, 0, 10};
+        memcpy(cbw + 15, cb, 10);
+        assert(usb_msc_out(cbw, 31) == 0);
+        usb_msc_rx_req(r, 64);
+        assert(ep_radr[1] != r);                       /* (room for the packet alone: through uh_rx) */
+        for (i = 0; (n = usb_msc_rx_poll(64, &done)) == 0; i++)
+            assert(!done && i < 10);
+        assert(i >= 3 && n == 64 && done && !memcmp(r, bot_img, 64));   /* (NAKed a while, then the packet) */
+        bot_delay_set = 0;
+        assert(usb_msc_rx(r + 64, 512 - 64, 500) == 512 - 64);
+        assert(usb_msc_rx(r, 13, 500) == 13 && r[4] == 0x77 && r[12] == 0);
+    }
+    /* a command the stick refuses with its IN endpoint halted: the halt cleared, the CSW read; then the reset */
+    cb[0] = 0xEE;
+    i = bot_clears;
+    assert(t_scsi(cb, 10, r, 64, 1) == 1 && bot_clears == i + 1u && !bot_halted_in);
+    assert(usb_msc_reset() == 0 && bot_resets == 1 && bot_clears == i + 3u);
+    assert(t_rw(0x28, 5, 1, r) == 0 && !memcmp(r, w, 512));   /* the pipe still good */
+    /* the cable pulled mid-read: the poll ends the session, the reader hears it, the device found again later */
+    gen = usb_msc_session();
+    assert(gen);
+    assert(usb_msc_out((uint8_t[31]){'U', 'S', 'B', 'C', 1, 0, 0, 0, 0, 2, 0, 0, 0x80, 0, 10, 0x28, 0, 0, 0, 0, 0, 0, 0, 1}, 31) == 0);
+    bot_delay_set = bot_delay = 1000;
+    usb_msc_rx_req(r, 64);
+    assert(usb_msc_rx_poll(64, &done) == 0);
+    line_state = 0;
+    for (i = 0; i < 16; i++)
+        uh_poll();
+    assert(!usb_msc_ready() && usb_msc_rx_poll(64, &done) == USB_MSC_GONE);
+    usb_host_task(fm1_ms);
+    assert(uh.msg == UH_MSG_LOST && !uh.msc);
+    uh.msg = 0;
+    line_state = 2;
+    bot_delay_set = bot_delay = 0;
+    bot_phase = 0;
+    assert(enumerate() && uh.msg == UH_MSG_MSC && usb_msc_ready() && usb_msc_session() == gen + 1u);
+    uh.msg = 0;
+    /* a stick that stops answering: 500 ms, then the session is ended for a fresh look */
+    bot_delay_set = 100000;
+    n = t_rw(0x28, 0, 1, r);
+    assert(n == USB_MSC_GONE && uh.fault);
+    bot_delay_set = 0;
+    usb_host_switch(0);
+    usb_host_task(fm1_ms);
+    assert(!uh.msc && !usb_msc_ready());
+    uh.msg = 0;
+    printf("USB host: a stick %s: commands, reads into any buffer, writes, a slow stick, a stall, the reset, "
+           "pulled, silent: OK\n", via_hub ? "behind a hub" : "direct");
+}
+#endif
+
+static void test_isr_tick(void) { usb_poll(); }
+#if FELUCCA_USB_HOST_DEVS > 1
+static void push_syn(uint32_t pkt)
+{
+    uint8_t *q = syn_q[syn_head % 8];
+    q[0] = (uint8_t)pkt;
+    q[1] = (uint8_t)(pkt >> 8);
+    q[2] = (uint8_t)(pkt >> 16);
+    q[3] = (uint8_t)(pkt >> 24);
+    syn_n[syn_head % 8] = 4;
+    syn_head++;
+}
+static uint32_t wire_to[512];           /* the address each wire packet went to */
+static void ack_ep(uint32_t ep)         /* the device ACKs EP1 / EP2's OUT: its packets on the wire, with their address */
+{
+    const uint8_t *p = ep_tadr[ep];
+    assert(ep_cnt[ep] && ep_cnt[ep] <= uh_d[ep - 1u].out_mps && !(ep_cnt[ep] & 3u));
+    for (uint32_t i = 0; i < ep_cnt[ep]; i += 4u) {
+        assert(wire_n < sizeof wire / sizeof wire[0]);
+        wire_to[wire_n] = tx_faddr[ep];
+        wire[wire_n++] = (uint32_t)p[i] | (uint32_t)p[i+1] << 8 | (uint32_t)p[i+2] << 16 | (uint32_t)p[i+3] << 24;
+    }
+    regs[ep][17] = 0;
+}
+static void run_ms(uint32_t ms)         /* TIMER5 and the main loop for `ms`, the devices ACKing every OUT */
+{
+    for (uint32_t t = 0; t < ms; t++) {
+        fm1_ms++;
+        usb_poll();
+        for (uint32_t ep = 1; ep <= 2u; ep++)
+            if (regs[ep][17] & 1u)
+                ack_ep(ep);
+        if (!(t % 20u))
+            usb_host_task(fm1_ms);
+    }
+}
+/* A controller (port 3) and a synth (port 2) behind the hub: both enumerate (the second while the first runs), each
+ * keeps its own endpoint and address, FADDR changes only between turns, input comes apart by device, midi_out_q goes
+ * to the device it is routed to and a device's own ring to that device. */
+static void test_two_devices(void)
+{
+    uint32_t i, k, s, c, p, got_k = 0, got_s = 0, to_k = 0, to_s = 0, turns, naks, stuck, pkts;
+    connect(HUB);
+    dev[HUB].port_dev[1] = 0;
+    dev[HUB].port_dev[2] = SYN + 1;
+    str_on = 1;
+    check_faddr = isr_in_waits = 1;
+    host_on();
+    assert(enumerate());
+    for (i = 0; i < 40 && !(usb_host_dev_up(0) && usb_host_dev_up(1)); i++)
+        run_ms(20);
+    assert(usb_host_dev_up(0) && usb_host_dev_up(1));
+    s = strcmp(usb_host_name_dev(0), "Test Synth") == 0 ? 0u : 1u;   /* the synth's port is scanned first */
+    k = s ^ 1u;
+    assert(s == 0 && !strcmp(usb_host_name_dev(k), "Test Keys 25"));
+    assert(uh_d[0].dev != uh_d[1].dev && uh_d[s].dev == dev[SYN].addr && uh_d[k].dev == dev[KBD].addr);
+    usb_host_raw_dev(0, 1);
+    usb_host_raw_dev(1, 1);
+    for (i = 0; i < 5; i++) {                            /* input from both, apart */
+        push_packet(0x007F3C99u | i << 16);
+        push_syn(0x00F8000Fu);
+        run_ms(10);
+    }
+    run_ms(20);
+    while (usb_host_rx_dev(k, &p)) { assert((p & 0xFFFFu) == 0x3C99u); got_k++; }
+    while (usb_host_rx_dev(s, &p)) { assert(p == 0x00F8000Fu); got_s++; }
+    assert(got_k == 5 && got_s == 5);
+    usb_host_midi_to(s);                                 /* the firmware's MIDI output (the clock) to the synth */
+    wire_n = 0;
+    for (i = 0; i < 8; i++) {
+        assert(midi_out_try(0x0000F80Fu));
+        assert(usb_host_tx_dev(k, 0x00057F90u | i << 16));   /* a light to the controller */
+        run_ms(4);
+    }
+    run_ms(40);
+    for (i = 0; i < wire_n; i++) {
+        if (wire[i] == 0x0000F80Fu) { assert(wire_to[i] == uh_d[s].dev); to_s++; }
+        else { assert((wire[i] & 0xFF00FFFFu) == 0x00007F90u && wire_to[i] == uh_d[k].dev); to_k++; }
+    }
+    assert(to_s == 8 && to_k == 8 && mo_r == mo_w);
+    for (c = 0; c < 2; c++) {
+        usb_host_dev_counts(c, &turns, &naks, &stuck, &pkts);
+        assert(turns > 10 && naks > 5 && !stuck);
+    }
+    assert(nak_timeouts > 10);
+    check_faddr = isr_in_waits = 0;
+    usb_host_switch(0);
+    usb_host_task(fm1_ms);
+    puts("USB host, two devices behind a hub: both found, turns on one FADDR, input apart, output routed: OK");
+}
+#if FELUCCA_USB_HOST_MSC
+/* A drive preferred (usb_host_prefer) and none behind the hub: the first MIDI device runs, and the one the first scan
+ * probed and left (its change bit already read: uh.hub_left) joins it. A drive there: it runs alone, no MIDI device
+ * joins it. */
+static void test_two_devices_drive_preferred(void)
+{
+    uint32_t i;
+    connect(HUB);
+    dev[HUB].port_dev[1] = 0;
+    dev[HUB].port_dev[2] = SYN + 1;
+    usb_host_prefer(UH_DEV_MSC);
+    check_faddr = isr_in_waits = 1;                     /* (the ISR runs in the main loop's waits: uh_hold) */
+    host_on();
+    assert(enumerate() && !uh.msc && uh.hub_left);
+    for (i = 0; i < 40 && !(usb_host_dev_up(0) && usb_host_dev_up(1)); i++)
+        run_ms(20);
+    assert(usb_host_dev_up(0) && usb_host_dev_up(1) && !uh.hub_left && uh_d[0].dev != uh_d[1].dev);
+    usb_host_switch(0);
+    usb_host_task(fm1_ms);
+    connect(HUB);
+    dev[HUB].port_dev[1] = SYN + 1;
+    dev[HUB].port_dev[2] = STICK + 1;
+    check_faddr = isr_in_waits = 1;
+    host_on();
+    assert(enumerate() && uh.msg == UH_MSG_MSC && usb_msc_ready() && uh_d[0].dev == dev[STICK].addr);
+    run_ms(400);
+    assert(usb_msc_ready() && !usb_host_dev_up(0) && !usb_host_dev_up(1));
+    usb_host_switch(0);
+    usb_host_task(fm1_ms);
+    check_faddr = isr_in_waits = 0;
+    usb_host_prefer(UH_DEV_MIDI);
+    uh.msg = 0;
+    puts("USB host, two devices and a drive preferred: the MIDI device left by the scan joins, a drive runs alone: OK");
+}
+#endif
+#endif
+
 int main(void)
 {
     devices_init();
     test_parse();
     test_device_mode_untouched();
+#if FELUCCA_USB_HOST_MIDI && FELUCCA_USB_HOST_HUB      /* (MIDI devices, many behind a hub) */
     test_keyboard(0);
     test_keyboard(1);
+#if FELUCCA_USB_HOST_RAW
     test_raw();
+#endif
     test_no_midi();
     test_idle_hub(0);
     test_idle_hub(1);
     test_failed_probe();
     test_slow_device();
+    test_addr_after_reset();
+    test_no_frames();
     test_hub_synth_unplug();
     test_host_output(0);
     test_host_output(1);
@@ -1255,7 +1906,26 @@ int main(void)
 #if FELUCCA_USB_HOST_NAME
     test_name();                                        /* (before the lifecycle test, which detaches) */
 #endif
+#if FELUCCA_USB_HOST_DEVS > 1
+    test_two_devices();                                 /* (before the lifecycle test, which detaches) */
+#if FELUCCA_USB_HOST_MSC
+    test_two_devices_drive_preferred();
+#endif
+#endif
+#endif
+#if FELUCCA_USB_HOST_MSC
+    test_msc_parse();
+#if !FELUCCA_USB_HOST_MIDI || !FELUCCA_USB_HOST_HUB
+    test_drive_only();
+#endif
+    test_msc(0);
+#if FELUCCA_USB_HOST_HUB
+    test_msc(1);
+#endif
+#endif
+#if FELUCCA_USB_HOST_MIDI
     test_mode_lifecycle();
+#endif
     test_descriptors();
     puts("USB host: all OK");
     return 0;

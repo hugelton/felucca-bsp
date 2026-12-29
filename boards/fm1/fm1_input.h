@@ -282,6 +282,7 @@ static volatile struct {
     uint16_t batt;               /* the battery's divider, 0..1023 (0: not read yet) */
     uint8_t batt_n;              /* the pot's slots since the battery's */
     uint8_t batting;             /* the pending conversion is the battery's */
+    uint8_t lit;                 /* the LED lines lit while the pending conversion ran (their pull on it: the app's) */
     uint16_t timeouts;           /* conversions not done after a tick (the clock too slow) */
 } fm1_an;
 
@@ -330,10 +331,12 @@ static void fm1__sr_latch(void)
     FM1_PR(FM1_PA, FM1_OUT) |= 1u << 1;
     FM1_PR(FM1_PA, FM1_OUT) &= ~(1u << 1);
 }
+static uint32_t fm1__sr_w;                         /* what the 595s' shift register holds (0: not known yet) */
 static void fm1__sr_word(uint32_t w)
 {
     fm1__sr_bits(w, 0, 16u);
     fm1__sr_latch();
+    fm1__sr_w = w;
 }
 
 static uint32_t fm1__rows(void)
@@ -589,7 +592,10 @@ static void fm1__an_start(uint32_t n, uint32_t lit)
         ch = fm1_an.phase ? FM1_ADC_ROW_PA8 : FM1_ADC_ROW_PA7;
         rowbit = fm1_an.phase ? 4u : 3u;
     }
-    fm1__led_lines(rowbit && !FM1_INPUT_LED_OK(n, rowbit) ? 0u : lit);   /* a held key: no LED current in its column */
+    lit = rowbit && !FM1_INPUT_LED_OK(n, rowbit) ? 0u : lit;   /* a held key: no LED current in its column (unless the
+                                                     * app corrects its reading for them: fm1_an.lit) */
+    fm1__led_lines(lit);
+    fm1_an.lit = (uint8_t)lit;
     fm1_an.col = (uint8_t)n;
     fm1_an.rowbit = (uint8_t)rowbit;
     if (rowbit && fm1_an.drive && FM1_INPUT_DRIVE(n, rowbit)) {
@@ -742,24 +748,42 @@ static int fm1_led_idle_on(void) { return fm1__an_f != 0u && fm1__an_idle == 1u;
 static void fm1_led_anim_stop(void) { fm1__an_f = 0; }   /* (the LEDs as the last frame left them: the UI writes them) */
 static void fm1_led_levels_start(void) { fm1__anim_begin(0, 2); }   /* the UI's levels (fm1_led_lv), until fm1_led_anim_stop */
 static int fm1_led_levels_on(void) { return fm1__an_f != 0u && fm1__an_idle == 2u; }
-static void fm1_input_tick(void)
+/* The tick in two halves, for a caller with work of its own to do while the dim pulse is on (fm1-base's TIMER5: the
+ * MIDI stamps): fm1_input_tick_begin, that work (short: FM1_PULSE_ROOM), fm1_input_tick_end. fm1_input_tick is both.
+ * Two things keep the tick short:
+ *   - a column is one shift from the one before it (the 595s keep their bits), so 9 ticks in 11 shift one bit. The
+ *     word is shifted whole for columns 0 and 2, so a bit lost to noise is back within a frame;
+ *   - on those 9 ticks the dim pulse is not waited out: the keys are debounced in it, and what is left of it is the
+ *     caller's. On the other two, or while an LED breathes, it rides on the 16 bits as described at the top. */
+#define FM1_INPUT_SPLIT 1
+#define FM1_PULSE_ROOM 34u        /* the caller's work between the halves, TIMER4 ticks (~1.4 us): with less of the pulse
+                                   * left than that (DIM LO), it ends in the first half */
+static struct {
+    uint32_t t0, t1, T;
+    uint8_t n, on;                /* on: the pulse is lit (since t1, for T) */
+} fm1__tk;
+static inline void fm1__pulse_end(void)
+{
+    uint32_t d;
+    do
+        d = fm1_ticks() - fm1__tk.t1;
+    while (d < fm1__tk.T);
+    fm1__led_lines(0);
+    fm1__tk.on = 0;
+    fm1_in_stat.dim_n++;
+    fm1_in_stat.dim_sum += d;
+}
+static void fm1_input_tick_begin(void)
 {
     uint32_t p = fm1__tick_col, n = p + 1u == FM1_NCOL ? 0u : p + 1u;
     uint32_t t0 = fm1_ticks(), g = t0 - fm1_in_stat.last, b = 0;
     uint32_t w = 0xFFFFu ^ (1u << n) ^ (n < 2u ? 1u << (11u + n) : 0u), lit, dim = 0, k = fm1__dim_k;
     uint32_t br = 0, kb = 0;
+    const uint32_t one = ((fm1__sr_w << 1 | 1u) & 0xFFFFu) == w;   /* one more bit in is column n */
     if (fm1_an.pend)                               /* the conversion started last tick, on column p */
         fm1__an_take();
     fm1__led_lines(0);
     fm1_in_stat.last = t0;
-    while (b < FM1_GAP_BINS - 1u && g >= (FM1_TICK_US * 3u / 2u * FM1_TICKS_PER_US << b))
-        b++;
-    fm1_in_stat.gap_hist[b]++;
-    if (g > fm1_in_stat.gap_max)
-        fm1_in_stat.gap_max = g;
-    fm1_in_stat.on[p] += g;
-    if (g > fm1_in_stat.on_max[p])
-        fm1_in_stat.on_max[p] = g;
     fm1_in.raw[p] = (uint8_t)fm1__rows();          /* column p has been latched one tick (the lines dark) */
     if (p == 0u)
         fm1__breath_frame();
@@ -776,28 +800,59 @@ static void fm1_input_tick(void)
             br = kb ? fm1_led_breath[p] & ~(lit | dim) : 0u;
         }
     }
-    if (dim | br) {                                /* the dim pulse of column p: over the first k bits */
-        uint32_t t1, d, T = fm1__dim_t;
-        t1 = fm1_ticks();                          /* (before the write: d spans one write and the bits) */
-        fm1__led_lines(lit | dim | br);
-        if (fm1__br_on) {                          /* (every pulse while any LED breathes: the same width) */
-            fm1__sr_bits(w, 0, kb);
-            fm1__led_lines(lit | dim);             /* (a shift shorter than the pulse waits after: the breath not) */
-            fm1__sr_bits(w, kb, k);
-        } else {
-            fm1__sr_bits(w, 0, k);                 /* (the 595 still drives column p) */
+    fm1__tk.t0 = t0;
+    fm1__tk.n = (uint8_t)n;
+    fm1__tk.on = 0;
+    if (one && !fm1__br_on) {                      /* one bit, and the pulse over the work that follows */
+        if (dim) {
+            fm1__tk.T = fm1__dim_t;
+            fm1__tk.t1 = fm1_ticks();
+            fm1__led_lines(lit | dim);
+            fm1__tk.on = 1;
         }
-        d = fm1_ticks() - t1;
-        while (k == 16u && d < T)                 /* only a shift shorter than the pulse waits */
-            d = fm1_ticks() - t1;
-        fm1__led_lines(0);
-        fm1__dim_k = (uint8_t)(d > T ? (k ? k - 1u : 0u) : d < T && k < 16u ? k + 1u : k);
-        fm1_in_stat.dim_n++;
-        fm1_in_stat.dim_sum += d;
+        fm1__sr_bits(w, 15u, 16u);                 /* (the 595s' outputs still drive column p) */
     } else {
-        k = 0;
+        if (dim | br) {                            /* the dim pulse of column p: over the first k bits */
+            uint32_t t1, d, T = fm1__dim_t;
+            t1 = fm1_ticks();                      /* (before the write: d spans one write and the bits) */
+            fm1__led_lines(lit | dim | br);
+            if (fm1__br_on) {                      /* (every pulse while any LED breathes: the same width) */
+                fm1__sr_bits(w, 0, kb);
+                fm1__led_lines(lit | dim);         /* (a shift shorter than the pulse waits after: the breath not) */
+                fm1__sr_bits(w, kb, k);
+            } else {
+                fm1__sr_bits(w, 0, k);             /* (the 595 still drives column p) */
+            }
+            d = fm1_ticks() - t1;
+            while (k == 16u && d < T)             /* only a shift shorter than the pulse waits */
+                d = fm1_ticks() - t1;
+            fm1__led_lines(0);
+            fm1__dim_k = (uint8_t)(d > T ? (k ? k - 1u : 0u) : d < T && k < 16u ? k + 1u : k);
+            fm1_in_stat.dim_n++;
+            fm1_in_stat.dim_sum += d;
+        } else {
+            k = 0;
+        }
+        fm1__sr_bits(w, k, 16u);
     }
-    fm1__sr_bits(w, k, 16u);
+    fm1__sr_w = w;
+    fm1__keys(p);                                  /* its keys now: no wait for the frame's end */
+    while (b < FM1_GAP_BINS - 1u && g >= (FM1_TICK_US * 3u / 2u * FM1_TICKS_PER_US << b))
+        b++;
+    fm1_in_stat.gap_hist[b]++;
+    if (g > fm1_in_stat.gap_max)
+        fm1_in_stat.gap_max = g;
+    fm1_in_stat.on[p] += g;
+    if (g > fm1_in_stat.on_max[p])
+        fm1_in_stat.on_max[p] = g;
+    if (fm1__tk.on && fm1_ticks() - fm1__tk.t1 + FM1_PULSE_ROOM > fm1__tk.T)
+        fm1__pulse_end();
+}
+static void fm1_input_tick_end(void)
+{
+    uint32_t n = fm1__tk.n, g;
+    if (fm1__tk.on)
+        fm1__pulse_end();
     fm1__sr_latch();                               /* column n, the lines dark */
     if (n == 0u) {                                 /* (a new frame: the mid level's turn, before column 0 lights) */
         fm1__mid_ph = (uint8_t)(fm1__mid_ph + 1u >= fm1__mid_n ? 0u : fm1__mid_ph + 1u);
@@ -808,17 +863,21 @@ static void fm1_input_tick(void)
     else
         fm1__led_lines(FM1__LIT(n));
     fm1__tick_col = (uint8_t)n;
-    fm1__keys(p);                                  /* its keys now: no wait for the frame's end */
     if (n == 0u) {
         fm1__frame();
         if (fm1__an_f)                             /* the power-on sweep: the next frame's picture */
             fm1__anim_frame();
     }
-    g = fm1_ticks() - t0;
+    g = fm1_ticks() - fm1__tk.t0;
     fm1_in_stat.cost_sum += g;
     fm1_in_stat.ticks++;
     if (g > fm1_in_stat.cost_max)
         fm1_in_stat.cost_max = g;
+}
+static __attribute__((unused)) void fm1_input_tick(void)
+{
+    fm1_input_tick_begin();
+    fm1_input_tick_end();
 }
 
 /* main-loop critical section against fm1_input_tick (main loop only: it

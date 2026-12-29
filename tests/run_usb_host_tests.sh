@@ -10,7 +10,8 @@ SANITIZE=${USB_TEST_SANITIZE--fsanitize=address,undefined}
 D="-DTEST_HOST=0 -DTEST_UAC=1"
 # desc-*: the device descriptors in an option set. TEST_GOLDEN_* are the CRC-32s the bsp built before
 # FELUCCA_UAC_MIDI_LAST (with it and FELUCCA_UAC_IAD 0, a build's descriptors stay byte for byte).
-for mode in host host-audio host-name device loader \
+for mode in host host-audio host-name host-msc host-msc-name host-msc-noraw host-msc-only host-two host-two-msc \
+        device loader \
         desc-midi desc-in desc-in-cdc desc-in-cdc1 desc-in-48k desc-asfirst desc-out desc-out-asfirst-cdc \
         desc-out-48k-asfirst desc-last desc-last-cdc desc-last-cdc1 desc-last-48k desc-last-out \
         desc-last-out-cdc desc-last-out-48k-cdc2 desc-last-asfirst desc-last-iad desc-last-out-iad-cdc desc-iad \
@@ -19,6 +20,12 @@ for mode in host host-audio host-name device loader \
         host) flags="" ;;
         host-audio) flags="-DTEST_UAC=1" ;;
         host-name) flags="-DFELUCCA_USB_HOST_NAME=1" ;;
+        host-msc) flags="-DFELUCCA_USB_HOST_MSC=1" ;;
+        host-msc-name) flags="-DFELUCCA_USB_HOST_MSC=1 -DFELUCCA_USB_HOST_NAME=1" ;;
+        host-msc-noraw) flags="-DFELUCCA_USB_HOST_MSC=1 -DFELUCCA_USB_HOST_RAW=0" ;;
+        host-msc-only) flags="-DFELUCCA_USB_HOST_MSC=1 -DFELUCCA_USB_HOST_RAW=0 -DFELUCCA_USB_HOST_MIDI=0 -DFELUCCA_USB_HOST_HUB=0" ;;
+        host-two) flags="-DFELUCCA_USB_HOST_NAME=1 -DFELUCCA_USB_HOST_DEVS=2" ;;
+        host-two-msc) flags="-DFELUCCA_USB_HOST_NAME=1 -DFELUCCA_USB_HOST_DEVS=2 -DFELUCCA_USB_HOST_MSC=1" ;;
         device) flags="-DTEST_HOST=0" ;;
         loader) flags="-DFELUCCA_LOADER=1" ;;
         desc-midi) flags="-DTEST_HOST=0 -DTEST_GOLDEN_PLAIN=0xD8A90D6A -DTEST_GOLDEN_CDC=0xB0107332" ;;
@@ -52,7 +59,7 @@ for mode in host host-audio host-name device loader \
     # Word splitting is intentional for the fixed compiler options above.
     "${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-function \
         -Wno-unused-variable -Wno-missing-field-initializers \
-        $SANITIZE -Ichip -Itests/stub $flags tests/usb_host_test.c -o "$USB_TEST_DIR/$mode"
+        $SANITIZE -Ichip $flags tests/usb_host_test.c -o "$USB_TEST_DIR/$mode"
     echo "$mode:"
     "$USB_TEST_DIR/$mode"
 done
@@ -65,6 +72,8 @@ done
 # and the output as two functions (FELUCCA_UAC_SPLIT, TEST_SPLIT), named or not, alone, and with all of the above;
 # the rings lent by the app (FELUCCA_UAC_MEM, TEST_MEM) in stereo, in 4 channels with the options on, and in 8 without
 # the output; the stereo input as a capture, and the streaming interfaces first (FELUCCA_UAC_AS_FIRST), for the check below.
+# the input that switches between ten channels and stereo at 44.1 or 48 kHz (FELUCCA_UAC_2CH), its stereo descriptors those of
+# the stereo build before it (TEST_DESC_ONLY).
 # Each run prints its bcdDevice and a CRC of its descriptors (bcdDevice and the serial string's index left out): two
 # configurations with one bcdDevice must have the same descriptors, so a host never takes two for one
 for flags in "" "-DTEST_OUT=0" "-DTEST_CH=4" "-DTEST_CH=4 -DTEST_24=1" "-DTEST_CH=4 -DTEST_24=1 -DTEST_CDC=1" "-DTEST_CH=4 -DTEST_TAP=1 -DTEST_OUT=0" "-DTEST_CH=8 -DTEST_TAP=1 -DTEST_OUT=0" \
@@ -78,7 +87,10 @@ for flags in "" "-DTEST_OUT=0" "-DTEST_CH=4" "-DTEST_CH=4 -DTEST_24=1" "-DTEST_C
              "-DTEST_SPLIT=1 -DTEST_NAMES=1 -DTEST_FB=1 -DTEST_O24=1 -DTEST_HC=1 -DTEST_CH=4 -DTEST_24=1" \
              "-DTEST_MEM=1" "-DTEST_MEM=1 -DTEST_OUT=0" "-DTEST_MEM=1 -DTEST_CH=4 -DTEST_24=1 -DTEST_HC=1 -DTEST_FB=1 -DTEST_O24=1" \
              "-DTEST_MEM=1 -DTEST_CH=8 -DTEST_OUT=0" \
-             "-DFELUCCA_UAC_CAPTURE=1 -DTEST_GOLDEN=0" "-DFELUCCA_UAC_AS_FIRST=1 -DTEST_GOLDEN=0"; do
+             "-DFELUCCA_UAC_CAPTURE=1 -DTEST_GOLDEN=0" "-DFELUCCA_UAC_AS_FIRST=1 -DTEST_GOLDEN=0" \
+             "-DTEST_OUT=0 -DFELUCCA_UAC_48K=1 -DTEST_DESC_ONLY=1" "-DTEST_CH=10 -DTEST_TAP=1 -DTEST_OUT=0 -DFELUCCA_UAC_2CH=1" \
+             "-DTEST_OUT=0 -DFELUCCA_UAC_48K=1 -DFELUCCA_UAC_MIDI_LAST=1 -DTEST_DESC_ONLY=1" \
+             "-DTEST_CH=10 -DTEST_TAP=1 -DTEST_OUT=0 -DFELUCCA_UAC_2CH=1 -DFELUCCA_UAC_MIDI_LAST=1 -DFELUCCA_UAC_DEEP=1"; do
     # Word splitting is intentional for the fixed compiler options above.
     "${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-function \
         -Wno-unused-variable -Wno-missing-field-initializers \

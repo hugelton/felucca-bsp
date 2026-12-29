@@ -19,7 +19,7 @@ build() {   # NAME EXPERIMENTAL
     if [ "$2" = 1 ]; then $CC -c "$ROOT/chip/fm1_cpu1.S" -o "$O/cpu1.o"; EXTRA="$O/cpu1.o"; fi
     $CC -Os -ffunction-sections -fno-builtin -Wall -Wno-unused-function -DHWTEST_EXPERIMENTAL="$2" \
         -I"$ROOT/chip" -I"$ROOT/boards/fm1" -c "$HERE/hwtest.c" -o "$O/hwtest.o"
-    "$TC/pi32v2/bin/ld" -T "$HERE/app.ld" "$O/crt0.o" "$O/vec.o" "$O/isr.o" $EXTRA "$O/hwtest.o" -o "$O/hwtest.elf"
+    "$TC/pi32v2/bin/ld" --gc-sections -e _start -T "$HERE/app.ld" "$O/crt0.o" "$O/vec.o" "$O/isr.o" $EXTRA "$O/hwtest.o" -o "$O/hwtest.elf"
     "$TC/common/bin/objcopy" -O binary -j .text "$O/hwtest.elf" "$O/text.bin"
     "$TC/common/bin/objcopy" -O binary -j .data "$O/hwtest.elf" "$O/data.bin"
     "$TC/common/bin/objcopy" -O binary -j .ram_text "$O/hwtest.elf" "$O/rt.bin"

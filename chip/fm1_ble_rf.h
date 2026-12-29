@@ -17,7 +17,7 @@
  *   delay                    the gaps of 20 us or more in stock's trace
  *   VCO scan                 §16.1 group 7: our own search (fm1_ble_vco_scan below), not stock's
  *   replay                   §16.1 group 10: the BBP reload, the same as the first load (group 4)
- *   skipped                  §16.2: the window-D read-back loop (DC / IQ [I]), TODO(hardware)
+ *   skipped                  §16.2: rapp_init: Wi-Fi TX predistortion constants, not used by BLE
  *   section marker           where a §16.1 group starts (found by register pattern: ble_rf_capture.py sections()):
  *                            2 analog word, 3 radio config, 4 BBP first load, 5 crystal trim (VM 106), 6 analog init,
  *                            7 VCO scan, 8 post-scan set-up, 10 BBP second phase, 11 RF-die LUT, 13 VM 108; then
@@ -510,7 +510,7 @@ static void fm1_ble_rf_exec(uint32_t pc, uint32_t end, const uint8_t *const rec[
                 fm1_ble_rf_stat.bad_op = (uint8_t)op;
             pc += 5;
         } else if (op == 0x8Fu) {
-            fm1_ble_rf_stat.skipped += p[pc + 1] | p[pc + 2] << 8;   /* TODO(hardware): the read-back loop */
+            fm1_ble_rf_stat.skipped += p[pc + 1] | p[pc + 2] << 8;   /* rapp_init (Wi-Fi TX only) */
             pc += 3;
         } else if (op == 0x91u) {                           /* the LUT words of two commands (packed) */
             pc += fm1_ble_rf_lut2(p + pc);
