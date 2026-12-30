@@ -50,6 +50,7 @@ static void fm1_lcd_send_data(const void *p, uint32_t n)
     }
 }
 
+static void ldr_leds_tick(void) {}
 #define LDR_SCREEN_TEST 1
 #include "../loader/ldr_screen.c"
 

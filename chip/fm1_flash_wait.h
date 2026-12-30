@@ -22,12 +22,16 @@
  * The unsigned difference survives one TIMER4 wrap (178.9 s), far beyond either bound. */
 #pragma once
 #define FL_ERR_LATE_READY (-4)
+#ifndef FL_WAIT_HOOK                               /* between two status reads (the update loader's lights); never the flash */
+#define FL_WAIT_HOOK() ((void)0)
+#endif
 RAMINL int fl_wait_issued(uint32_t issued, uint32_t normal, uint32_t extended, uint32_t *took_us)
 {
     for (;;) {
         uint32_t status = fl_rdsr(0x05), dt = (T4_CNT - issued) / 24u;
         if (!(status & 1u)) { *took_us = dt; return dt <= normal ? 0 : FL_ERR_LATE_READY; }
         if (dt >= extended) fl_reset_busy();
+        FL_WAIT_HOOK();
     }
 }
 /* The fast install's erase while a sector comes in (fm1_flash.h fl_erase4k_end_ram): the caller did its own work (a
