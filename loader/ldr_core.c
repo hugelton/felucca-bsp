@@ -81,6 +81,20 @@ static void ldr_record_clear(void);
 static void ldr_progress(uint32_t done, uint32_t total);
 static void ldr_res_window(uint32_t lo, uint32_t hi);
 
+#ifndef LDR_BUSY_HOOK
+#define LDR_BUSY_HOOK() ((void)0)                    /* each 64 bytes of a CRC (loader.c: the lights) */
+#endif
+static uint32_t ldr_crc16(const uint8_t *p, uint32_t n, uint32_t c)   /* ota_crc16 over a long buffer */
+{
+    uint32_t k;
+    for (; n; p += k, n -= k) {
+        k = n > 64u ? 64u : n;
+        c = ota_crc16(p, k, c);
+        LDR_BUSY_HOOK();
+    }
+    return c;
+}
+
 /* SFC cipher: per 32-byte block, key ^ (block offset >> 2) */
 static void ldr_sfc(uint8_t *p, uint32_t n, uint32_t base_off, uint32_t key)
 {
@@ -134,12 +148,12 @@ static int ldr_check(uint32_t fl_off, uint32_t fl_size, uint32_t want, uint16_t 
         n = fl_size - i > 512u ? 512u : fl_size - i;
         if (ota_read(fl_off + i, b, n))
             return -7;
-        crc = ota_crc16(b, n, crc);
+        crc = ldr_crc16(b, n, crc);
         if (!((i + n) & 0xFFFu))
             ldr_progress(i + n, total);
         if (i >= LDR_APP_LO && i < LDR_APP_HI) {     /* (512-byte reads from 0: never across a sector) */
             uint32_t k = (i - LDR_APP_LO) >> 12;
-            sc[k] = (uint16_t)ota_crc16(b, n, (i & 0xFFFu) ? sc[k] : 0u);
+            sc[k] = (uint16_t)ldr_crc16(b, n, (i & 0xFFFu) ? sc[k] : 0u);
         }
     }
     return crc == want ? 0 : -12;
@@ -299,6 +313,8 @@ static uint32_t ldr_crc32_run(uint32_t c, const uint8_t *p, uint32_t n)
         c ^= *p++;
         for (k = 0; k < 8u; k++)
             c = (c >> 1) ^ (c & 1u ? 0xEDB88320u : 0u);
+        if (!(n & 63u))
+            LDR_BUSY_HOOK();
     }
     return c;
 }
@@ -441,11 +457,11 @@ static void ldr_xres(const uint32_t *x, uint32_t chunk, uint8_t *sec, uint8_t *c
     for (s = base; s < base + size; s += 0x1000u) {
         if (ldr_fread(s, cur, 0x1000u) || ldr_record(cur, LDR_ST_MAGIC))
             return;                                      /* (saves there) */
-        c = ota_crc16(cur, 0x1000u, c);
+        c = ldr_crc16(cur, 0x1000u, c);
     }
     if (c == x[3] || ldr_pkg(off, sec, 0x1000u, chunk))
         return;                                          /* the package's already (or the host stopped) */
-    c = c0 = ota_crc16(sec, 0x1000u, 0);                 /* (the first sector's, as it comes again at the end) */
+    c = c0 = ldr_crc16(sec, 0x1000u, 0);                 /* (the first sector's, as it comes again at the end) */
     ldr_res_window(base, base + size);
     if (ldr_erase(base))                                 /* the first sector (an app's header) goes first */
         goto out;
@@ -453,10 +469,10 @@ static void ldr_xres(const uint32_t *x, uint32_t chunk, uint8_t *sec, uint8_t *c
         if (ldr_pkg(off + (s - base), sec, 0x1000u, chunk) || ldr_is_record(sec + 0xF00u) ||
             ldr_fread(s, cur, 0x1000u) || (!ota_memeq(sec, cur, 0x1000u) && ldr_write_sector(s, sec, cur, 0)))
             goto out;
-        c = ota_crc16(sec, 0x1000u, c);
+        c = ldr_crc16(sec, 0x1000u, c);
         ldr_progress(done += 0x1000u, total);
     }
-    if (c == x[3] && !ldr_pkg(off, sec, 0x1000u, chunk) && ota_crc16(sec, 0x1000u, 0) == c0 &&
+    if (c == x[3] && !ldr_pkg(off, sec, 0x1000u, chunk) && ldr_crc16(sec, 0x1000u, 0) == c0 &&
         !ldr_is_record(sec + 0xF00u))
         (void)ldr_write_sector(base, sec, cur, 1);
 out:
@@ -533,7 +549,7 @@ static int ldr_classic(void)
             for (k = 0; k < 0x1000u; k += 512u)
                 if (ota_read(fl_off + s + k, sec + k, 512))
                     return -7;
-            if (ota_crc16(sec, 0x1000u, 0) == sc[(s - LDR_APP_LO) >> 12])
+            if (ldr_crc16(sec, 0x1000u, 0) == sc[(s - LDR_APP_LO) >> 12])
                 break;
             if (again == 2u)
                 return -13;
@@ -602,7 +618,7 @@ static int ldr_table_ok(const uint8_t *t, uint32_t n, uint32_t want)
 
 static int ldr_same(const uint8_t *b, const uint8_t *t)
 {
-    return ota_crc16(b, 0x1000u, 0) == ota_rd16(t) && ldr_crc32(b, 0x1000u) == ota_rd32(t + 2);
+    return ldr_crc16(b, 0x1000u, 0) == ota_rd16(t) && ldr_crc32(b, 0x1000u) == ota_rd32(t + 2);
 }
 
 /* one sector from the host, as the table says, while its erase runs */

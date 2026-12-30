@@ -82,11 +82,17 @@ static void scr_cmd(uint8_t c)
     fm1_lcd_deselect();
 }
 
-static void scr_data(const void *p, uint32_t n)     /* n > 0 */
+static void scr_data(const void *p, uint32_t n)     /* in pieces: the lights go on between them (ldr_leds.c) */
 {
-    fm1_lcd_send_data(p, n);
-    fm1_lcd_wait();
-    fm1_lcd_deselect();
+    const uint8_t *b = p;
+    uint32_t k;
+    for (; n; b += k, n -= k) {
+        k = n > 256u ? 256u : n;
+        fm1_lcd_send_data(b, k);
+        fm1_lcd_wait();
+        fm1_lcd_deselect();
+        ldr_leds_tick();
+    }
 }
 
 static void scr_window(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
