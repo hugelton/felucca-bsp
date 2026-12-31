@@ -17,6 +17,9 @@
 #define LDR_FAST_CHUNK 4096u           /* the fast install (ldr_core.c): one sector per read */
 #define OTA_FRAME_MAX 4200u            /* a decoded 4 KiB response (4111 B) */
 #define RING_PUBLISH() __asm__ volatile("" ::: "memory")
+static void ldr_leds_tick(void);       /* ldr_leds.c: the lights go on while the flash is busy, in a CRC */
+#define FL_WAIT_HOOK() ldr_leds_tick()
+#define LDR_BUSY_HOOK() ldr_leds_tick()
 #include "fm1_time.h"
 #include "fm1_sys.h"
 /* the loader may write the app area and clear update records (program over one, or erase its own staging); never
@@ -35,6 +38,7 @@ static uint32_t ldr_res_lo, ldr_res_hi;
 _Static_assert(((LDR_FAST_CHUNK + 15u) * 8u + 6u) / 7u + 2u <= FELUCCA_SX_IN, "FELUCCA_SX_IN: a 4 KiB reply whole");
 _Static_assert(LDR_FAST_CHUNK + 15u <= OTA_FRAME_MAX, "OTA_FRAME_MAX: a 4 KiB reply decoded");
 #include "ldr_screen.c"
+#include "ldr_leds.c"
 
 static uint32_t ldr_ms(void)   /* monotonic ms; survives the TIMER4 wrap (178.9 s) */
 {
@@ -52,6 +56,7 @@ static void ldr_poll(void)                          /* USB at ~2 kHz, watchdog; 
     static uint32_t last;
     uint32_t now = fm1_ticks();
     fm1_wdt_feed();
+    ldr_leds_tick();
     if (now - last >= 500u * FM1_TICKS_PER_US) {
         last = now;
         usb_poll();
@@ -86,7 +91,19 @@ static void ota_commit(const uint8_t *parm) { (void)parm; }
 #include "../chip/ota.c"
 
 /* ---- ldr_core.c hooks: interrupts are off for the whole loader ---- */
-static int ldr_fread(uint32_t off, void *p, uint32_t n) { return fl_read_ram(off, p, n); }
+static int ldr_fread(uint32_t off, void *p, uint32_t n)
+{
+    uint8_t *b = p;
+    uint32_t k;
+    int rc;
+    for (; n; off += k, b += k, n -= k) {           /* (in pieces: the lights go on between them) */
+        k = n > 256u ? 256u : n;
+        ldr_leds_tick();
+        if ((rc = fl_read_ram(off, b, k)) != 0)
+            return rc;
+    }
+    return 0;
+}
 static int ldr_erase(uint32_t off)
 {
     uint32_t took;
@@ -120,7 +137,12 @@ static int ldr_erase_end(void)
     ldr_er_on = 0;
     return fl_erase4k_end_ram(&ldr_er_saved, ldr_er_issued, &took);
 }
-static void ldr_progress(uint32_t done, uint32_t total) { ldr_screen_progress(done, total); ldr_poll(); }
+static void ldr_progress(uint32_t done, uint32_t total)
+{
+    ldr_leds_progress(done, total);
+    ldr_screen_progress(done, total);
+    ldr_poll();
+}
 static void ldr_res_window(uint32_t lo, uint32_t hi)
 {
     ldr_res_lo = lo;
@@ -134,6 +156,7 @@ void ldr_main(void)
 {
     fm1_wdt_arm(0x0D);                              /* ~8 s, fed by ldr_poll */
     fm1_time_init();
+    ldr_leds_init();                                /* the keys and buttons dark until the bar moves */
     ldr_screen_init();                              /* "UPDATING", "DO NOT UNPLUG", the bar, "0%" (~0.4 s) */
     usb_start();
     for (;;) {
@@ -151,7 +174,7 @@ void ldr_main(void)
             ldr_screen_progress(0, 1);              /* an install: from here a silent host is a lost cable */
             if (ldr_session() == 0) {
                 ldr_screen_done();                  /* "DONE", "RESTARTING" */
-                fm1_delay_ms(200);                  /* the "success" reply leaves */
+                ldr_leds_hold(200);                 /* the "success" reply leaves */
                 usb_detach();
                 fm1_delay_ms(30);
                 fm1_core_reset();                   /* the SPL boots the new app */

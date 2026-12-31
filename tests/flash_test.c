@@ -63,7 +63,8 @@ static unsigned checks, fails;
 
 static void reset(void)
 {
-    calls = fail_at = core = c1 = syncs = 0;
+    calls = fail_at = core = syncs = 0;
+    c1 = 0x01000002u;                               /* CPU1 held, as an FM-1 reads C1_CON after a reset */
     cfg = 0x7B5u;                                   /* both interrupt enables set (bits 8 and 9) */
     fm1_flash_cpu1_idle = 0;
 }
@@ -148,11 +149,13 @@ static void locking(void)
     cfg &= ~0x200u;
     CHECK(fm1_flash_access_ok()); /* cli (bit 9) alone: off, as the SDK's cpu_irq_disabled */
     cfg = 0x7B5u & ~0x100u;
-    CHECK(fm1_flash_access_ok()); /* irq_save (bit 8); CPU1 never started */
+    CHECK(fm1_flash_access_ok()); /* irq_save (bit 8); CPU1 held */
     c1 = 10u;
-    CHECK(fm1_flash_access_ok()); /* CPU1 held */
+    CHECK(fm1_flash_access_ok()); /* bit 1 decides, whatever bit 3 reads */
     c1 = 8u;
     CHECK(fm1_flash_access_ok() == !FM1_CPU1); /* unknown/busy CPU1: refused in a build with the second core */
+    c1 = 0x01000000u;
+    CHECK(fm1_flash_access_ok() == !FM1_CPU1); /* the same as an FM-1 reads it: bit 3 is 0 while CPU1 runs */
     fm1_flash_cpu1_idle = 1;
     CHECK(fm1_flash_access_ok()); /* registered RAM idle */
     core = 1;

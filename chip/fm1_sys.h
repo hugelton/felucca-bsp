@@ -218,6 +218,13 @@ static void fm1_reboot(void)
     __asm__ volatile("cli");
     fm1_cpu1_stop();                                    /* the second core held (fm1_cpu1_stop.h) */
     fm1_p33_or(FM1_P3_PR_PWR, 0x10);
+    {   /* the chip resets within that write. If it did not land (a crash can leave a P33 transfer half done), the core
+         * reset after 1 ms, as fm1_core_reset's: else the crash screen stays until power-off (seen by RESON-8) */
+        const uint32_t t0 = FM1_T4_CNT;
+        while ((uint32_t)(FM1_T4_CNT - t0) < 1000u * FM1_TICKS_PER_US)
+            ;
+    }
+    FM1_PWR_CON |= 0x10u;
     for (;;)
         ;
 }

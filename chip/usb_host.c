@@ -388,10 +388,11 @@ static int uh_hub_probe(uint8_t addr, uint8_t mps, uint8_t cfgval, uh_midi_t *m)
  * streaming interface (or, with FELUCCA_USB_HOST_MSC, a bulk-only mass-storage one) select it (uh.found = its
  * address, for device uh.slot). UH_DEV_MIDI, UH_DEV_MSC, or UH_DEV_NONE (0: including a hub below depth 0 and a
  * device that fails). */
+#define UH_ADDR_TRIES 3u                                /* SET_ADDRESS tried again after a reset, at most */
 static int uh_probe(uint8_t depth, uh_midi_t *m)
 {
     uint8_t d8[8], mps, cls, addr = uh.next_addr++;
-    uint32_t total;
+    uint32_t total, t;
     int r;
     r = uh_ctl(0, 0x80, 6, 0x0100, 0, 8, d8, 8);        /* GET_DESCRIPTOR(device), first 8 bytes */
     if (r < 8)
@@ -399,8 +400,18 @@ static int uh_probe(uint8_t depth, uh_midi_t *m)
     uh.answered = 1;                                    /* (the root's device, or a hub port's: uh_connect, uh_hub_port_probe) */
     mps = d8[7] == 16u || d8[7] == 32u || d8[7] == 64u ? d8[7] : 8u;
     cls = d8[4];
-    if (uh_ctl(0, 0x00, 5, addr, 0, 0, 0, mps) < 0)     /* SET_ADDRESS */
-        return 0;
+    /* SET_ADDRESS, again after a bus reset if it goes unanswered (a root device; a hub's device: after a wait), as
+     * Windows and Linux reset before it: an OXI ONE answers the first descriptor, then not SET_ADDRESS until reset */
+    for (t = 0; (r = uh_ctl(0, 0x00, 5, addr, 0, 0, 0, mps)) < 0; t++) {
+        if (t == UH_ADDR_TRIES)
+            return 0;
+        if (depth == 0u) {
+            sie_wr(S_POWER, 0x08u);                     /* bus reset */
+            uh_wait(50);
+            sie_wr(S_POWER, 0);
+        }
+        uh_wait(40u << t);                              /* (the OXI: 40 ms after its reset) */
+    }
     uh_wait(10);                                        /* the device settles to its new address */
     r = uh_ctl(addr, 0x80, 6, 0x0200, 0, 9, uh_cfg, mps);
     if (r < 9)
@@ -730,6 +741,17 @@ static void uh_host_up(void)
     uh.hub_addr = 0;
 }
 
+/* Frames sent in 3 ms (3: SOFs go out). On the FM-1 none went out after a session's first root reset, and a device
+ * with no SOF for 3 ms suspends: it answers its first request, then not the next (an OXI ONE's SET_ADDRESS). From
+ * flutter's tests (substatica/flutter-fm1, MPL-2.0 changes to this file). */
+static uint32_t uh_frames(void)
+{
+    uint32_t f0 = sie_rd(S_FRAME1) | (sie_rd(S_FRAME2) & 7u) << 8, f1;
+    uh_wait(3);
+    f1 = sie_rd(S_FRAME1) | (sie_rd(S_FRAME2) & 7u) << 8;
+    return (f1 - f0) & 0x7FFu;
+}
+
 /* a device is on the line: reset the bus and find the MIDI endpoint */
 static void uh_connect(void)
 {
@@ -754,6 +776,8 @@ static void uh_connect(void)
         uh_wait(100u << t);
         uh.next_addr = UH_FIRST_ADDR;
         uh.answered = 0;
+        if (!uh_frames() && t + 1u < UH_ROOT_TRIES)
+            continue;                                   /* no frames going out: the device asleep, reset again */
         if ((ok = uh_probe(0, &m)) || uh.answered)
             break;
     }

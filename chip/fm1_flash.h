@@ -186,12 +186,44 @@ RAMINL void fl_reset_busy(void)
 }
 #include "fm1_flash_wait.h"                       /* fl_wait_issued: shared with the host model (tests/) */
 
+#if FL_ERASE_SLICED
+/* one window of a sector erase in short windows (fm1_flash_slice.h: fls_window, all of it inlined here: nothing it
+ * runs is in the flash). FLS_START issues the erase, FLS_RESUME resumes it; it runs for j->slice_us and is suspended,
+ * or ends. IRQs OFF, j in RAM */
+#define FLS_INL     RAMINL
+#define FLS_NOW()   T4_CNT
+#define FLS_SR1()   fl_rdsr(0x05)
+#define FLS_SR2()   fl_rdsr(0x35)
+#define FLS_ERASE(off) do { fl_cs(0); fl_tx(0x20); fl_addr(off); fl_cs(1); } while (0)
+#define FLS_PROG(off, src, n) do { uint32_t pi_; fl_cs(0); fl_tx(0x02); fl_addr(off); \
+                                   for (pi_ = 0; pi_ < (n); pi_++) fl_tx((src)[pi_]); fl_cs(1); } while (0)
+#define FLS_CMD(c)  do { fl_cs(0); fl_tx((uint8_t)(c)); fl_cs(1); } while (0)
+/* (the boot's status read, one inlined site: .ram_text may not call) */
+#define FLS_BSR(c)  fl_rdsr((uint8_t)(c))
+#define FLS_INVAL(off) fl_inval(off, 4096u)
+#ifndef FLS_GAP_HOOK                               /* the caller's work between two windows (main loop, the flash idle) */
+#define FLS_GAP_HOOK() ((void)0)
+#endif
+#ifndef FLS_GAP                                    /* between two windows, the interrupts on and the XIP back */
+#define FLS_GAP()   do { uint32_t g0 = T4_CNT; while (T4_CNT - g0 < 20u * 24u) ; FLS_GAP_HOOK(); } while (0)   /* 20 us */
+#endif
+#define FLS_WINDOW_FN fl_erase_window
+#include "fm1_flash_slice.h"
+#endif
+
 /* ---- entry points: IRQs OFF, args/buffers in RAM ---- */
 
 static RAMFN uint32_t fl_jedec_ram(void)                 /* 0x856014 (Puya P25Q80) or 0xB36014 (UC25HQ80) */
 {
     fl_saved_t s; uint32_t id;
     if (fl_enter(&s)) return 0;
+#if FL_ERASE_SLICED
+    /* A reset in the middle of a sliced erase leaves the part suspended: it then ignores the next erase command and shows
+     * WIP 0, an erase taken as done on a dirty sector. This is the boot's first flash command, so that erase is finished
+     * here (fls_boot_resume: only if the part shows itself suspended). A part still busy at the bound is ended as
+     * fl_reset_busy does, never given back to the XIP busy */
+    if (fls_boot_resume()) fl_reset_busy();
+#endif
     fl_cs(0); fl_tx(0x9F);
     id = (uint32_t)fl_rx() << 16; id |= (uint32_t)fl_rx() << 8; id |= fl_rx();
     fl_cs(1);
@@ -274,27 +306,6 @@ static RAMFN_LDR int fl_erase4k_end_ram(const fl_saved_t *s, uint32_t issued, ui
 }
 
 #if FL_ERASE_SLICED
-/* one window of a sector erase in short windows (fm1_flash_slice.h: fls_window, all of it inlined here: nothing it
- * runs is in the flash). FLS_START issues the erase, FLS_RESUME resumes it; it runs for j->slice_us and is suspended,
- * or ends. IRQs OFF, j in RAM */
-#define FLS_INL     RAMINL
-#define FLS_NOW()   T4_CNT
-#define FLS_SR1()   fl_rdsr(0x05)
-#define FLS_SR2()   fl_rdsr(0x35)
-#define FLS_ERASE(off) do { fl_cs(0); fl_tx(0x20); fl_addr(off); fl_cs(1); } while (0)
-#define FLS_PROG(off, src, n) do { uint32_t pi_; fl_cs(0); fl_tx(0x02); fl_addr(off); \
-                                   for (pi_ = 0; pi_ < (n); pi_++) fl_tx((src)[pi_]); fl_cs(1); } while (0)
-#define FLS_CMD(c)  do { fl_cs(0); fl_tx((uint8_t)(c)); fl_cs(1); } while (0)
-#define FLS_INVAL(off) fl_inval(off, 4096u)
-#ifndef FLS_GAP_HOOK                               /* the caller's work between two windows (main loop, the flash idle) */
-#define FLS_GAP_HOOK() ((void)0)
-#endif
-#ifndef FLS_GAP                                    /* between two windows, the interrupts on and the XIP back */
-#define FLS_GAP()   do { uint32_t g0 = T4_CNT; while (T4_CNT - g0 < 20u * 24u) ; FLS_GAP_HOOK(); } while (0)   /* 20 us */
-#endif
-#define FLS_WINDOW_FN fl_erase_window
-#include "fm1_flash_slice.h"
-
 static RAMFN int fl_erase_window_ram(uint32_t off, uint32_t op, fls_job_t *j)
 {
     fl_saved_t s; int rc;

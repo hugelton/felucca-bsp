@@ -147,6 +147,35 @@ FLS_INL int fls_window(uint32_t off, uint32_t op, fls_job_t *j)
     return rc;
 }
 
+/* the boot's, before the first erase: a part a reset left suspended (SUS1 / SUS2 set) is resumed and waited out, else the
+ * next erase command would be ignored with WIP 0 (taken as done). Nothing is sent to a part not suspended. 0 = idle;
+ * -4 = still busy at FLS_HOLD_US (the caller ends it: fl_reset_busy). 7Ah sets WIP "immediately" (datasheet 10.43), but a
+ * status read in the same instant may still show 0: two reads are thrown away first */
+#ifndef FLS_BSR                              /* the boot's status read: 0x05 SR1, 0x35 SR2 (a firmware may make it one call) */
+#define FLS_BSR(c) ((c) == 0x35u ? FLS_SR2() : FLS_SR1())
+#endif
+FLS_INL int fls_boot_resume(void)
+{
+    uint32_t t = 0, n = 0, cmd = 0x35u, sr;        /* one status-read site in a loop: .ram_text code that is run once */
+    for (;;) {
+        sr = FLS_BSR(cmd);
+        if (!n) {                                   /* SR2: suspended? */
+            if (!(sr & 0x84u))
+                return 0;
+            FLS_CMD(0x7Au);
+            cmd = 0x05u;
+            t = FLS_NOW();
+        } else if (n >= 3u) {                       /* (reads 1 and 2: thrown away) */
+            if (!(sr & 1u))
+                return 0;
+            if ((uint32_t)(FLS_NOW() - t) > FLS_HOLD_US * FLS_TPU)
+                return -4;
+        }
+        if (n < 3u)
+            n++;
+    }
+}
+
 #ifdef FLS_WINDOW_FN
 static int FLS_WINDOW_FN(uint32_t off, uint32_t op, fls_job_t *j);   /* one window, IRQs off around it (the caller's) */
 /* the whole erase: windows until it is done (0) or failed (< 0). j: slice_us, quiet, quiet_n set, the rest 0 */
