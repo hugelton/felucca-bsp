@@ -174,6 +174,7 @@ void ldr_main(void)
             ldr_screen_progress(0, 1);              /* an install: from here a silent host is a lost cable */
             if (ldr_session() == 0) {
                 ldr_screen_done();                  /* "DONE", "RESTARTING" */
+                ldr_leds_progress(1, 1);            /* every key, also when regions kept as they were moved no bar */
                 ldr_leds_hold(200);                 /* the "success" reply leaves */
                 usb_detach();
                 fm1_delay_ms(30);
